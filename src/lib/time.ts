@@ -77,6 +77,55 @@ export function yearMonthRange(yearMonth: string): { start: Date; end: Date } {
   };
 }
 
+/** "YYYY-MM" を前後の月にずらす（画面の月送りに使う） */
+export function shiftYearMonth(yearMonth: string, delta: number): string {
+  const match = /^(\d{4})-(\d{2})$/.exec(yearMonth);
+  if (!match) {
+    throw new Error(`年月の形式が不正です: ${yearMonth}（YYYY-MM で指定してください）`);
+  }
+  const base = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1 + delta, 1));
+  const y = base.getUTCFullYear();
+  const m = String(base.getUTCMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+/**
+ * 入力欄の "YYYY-MM-DDTHH:mm"（datetime-local の値）を
+ * JST の壁時計として解釈し、対応する瞬間を返す。
+ *
+ * 入力欄はブラウザのローカル時刻をそのまま文字列で送ってくるが、
+ * サーバーは UTC で動くため new Date(値) に渡すと9時間ずれる。
+ *
+ * @returns 解釈できない形式なら undefined（呼び出し側で「現在時刻」に倒す）
+ */
+export function parseJstLocalDateTime(value: string | undefined | null): Date | undefined {
+  if (!value) return undefined;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(value.trim());
+  if (!m) return undefined;
+
+  const [, y, mo, d, h, mi] = m;
+  const month = Number(mo);
+  const day = Number(d);
+  const hour = Number(h);
+  const minute = Number(mi);
+
+  if (month < 1 || month > 12) return undefined;
+  if (day < 1 || day > 31) return undefined;
+  if (hour > 23 || minute > 59) return undefined;
+
+  return new Date(Date.UTC(Number(y), month - 1, day, hour, minute) - JST_OFFSET_MS);
+}
+
+/**
+ * "YYYY-MM-DD"（date 入力欄の値）を、その日の JST 正午の瞬間として返す。
+ *
+ * 正午にするのは、この値を toJstDateOnly に通したときに
+ * 前後どちらの日にもずれないようにするため。
+ */
+export function parseJstDate(value: string | undefined | null): Date | undefined {
+  return parseJstLocalDateTime(value ? `${value.trim()}T12:00` : undefined);
+}
+
 /**
  * 勤務時間（分）を計算する。
  *

@@ -8,6 +8,9 @@ import {
   yearMonthRange,
   calcWorkMinutes,
   formatMinutes,
+  parseJstLocalDateTime,
+  parseJstDate,
+  shiftYearMonth,
 } from './time';
 
 /** JST の壁時計を指定して UTC の Date を作るテスト用ヘルパ */
@@ -133,5 +136,84 @@ describe('formatMinutes', () => {
   it('null は空文字', () => {
     expect(formatMinutes(null)).toBe('');
     expect(formatMinutes(undefined)).toBe('');
+  });
+});
+
+describe('parseJstLocalDateTime', () => {
+  it('入力欄の値を JST の壁時計として解釈する', () => {
+    // JST 9:00 は UTC 0:00
+    expect(parseJstLocalDateTime('2026-08-12T09:00')?.toISOString()).toBe(
+      '2026-08-12T00:00:00.000Z'
+    );
+  });
+
+  it('JST の午前0時台は前日の UTC になる', () => {
+    expect(parseJstLocalDateTime('2026-08-12T00:30')?.toISOString()).toBe(
+      '2026-08-11T15:30:00.000Z'
+    );
+  });
+
+  it('解釈した値を toJstDateOnly に通すと入力どおりの日付になる', () => {
+    // 深夜勤務の打刻を手入力したケース。日付がずれないことを確認する
+    const at = parseJstLocalDateTime('2026-08-12T01:00');
+    expect(formatJstDate(at!)).toBe('2026-08-12');
+    expect(toJstDateOnly(at!).toISOString()).toBe('2026-08-12T00:00:00.000Z');
+  });
+
+  it('秒まで付いた値も先頭の分までで解釈する', () => {
+    expect(parseJstLocalDateTime('2026-08-12T09:00:45')?.toISOString()).toBe(
+      '2026-08-12T00:00:00.000Z'
+    );
+  });
+
+  it('空・不正な形式は undefined', () => {
+    expect(parseJstLocalDateTime(undefined)).toBeUndefined();
+    expect(parseJstLocalDateTime('')).toBeUndefined();
+    expect(parseJstLocalDateTime('2026-08-12')).toBeUndefined();
+    expect(parseJstLocalDateTime('きょう')).toBeUndefined();
+  });
+
+  it('範囲外の月日時分は undefined', () => {
+    expect(parseJstLocalDateTime('2026-13-01T09:00')).toBeUndefined();
+    expect(parseJstLocalDateTime('2026-08-32T09:00')).toBeUndefined();
+    expect(parseJstLocalDateTime('2026-08-12T24:00')).toBeUndefined();
+    expect(parseJstLocalDateTime('2026-08-12T09:60')).toBeUndefined();
+  });
+});
+
+describe('parseJstDate', () => {
+  it('日付だけの入力を JST 正午として解釈する', () => {
+    // JST 12:00 は UTC 3:00
+    expect(parseJstDate('2026-08-12')?.toISOString()).toBe('2026-08-12T03:00:00.000Z');
+  });
+
+  it('正午基準なので日付の切り出しがずれない', () => {
+    const d = parseJstDate('2026-08-12');
+    expect(toJstDateOnly(d!).toISOString()).toBe('2026-08-12T00:00:00.000Z');
+  });
+
+  it('空・不正は undefined', () => {
+    expect(parseJstDate(undefined)).toBeUndefined();
+    expect(parseJstDate('2026-08')).toBeUndefined();
+  });
+});
+
+describe('shiftYearMonth', () => {
+  it('前後の月にずらす', () => {
+    expect(shiftYearMonth('2026-08', -1)).toBe('2026-07');
+    expect(shiftYearMonth('2026-08', 1)).toBe('2026-09');
+  });
+
+  it('年をまたぐ', () => {
+    expect(shiftYearMonth('2026-01', -1)).toBe('2025-12');
+    expect(shiftYearMonth('2026-12', 1)).toBe('2027-01');
+  });
+
+  it('複数月ずらせる', () => {
+    expect(shiftYearMonth('2026-08', -12)).toBe('2025-08');
+  });
+
+  it('不正な形式は例外', () => {
+    expect(() => shiftYearMonth('2026/08', 1)).toThrow();
   });
 });
