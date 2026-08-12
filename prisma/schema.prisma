@@ -1,0 +1,279 @@
+// 勤怠管理アプリ - データモデル
+// 旧GAS版のスプレッドシート構造からの移行先。
+// 旧版の最大の弱点だった「日付＋社員コードの重複」は
+// AttendanceRecord の @@unique([employeeId, workDate]) でDB制約として担保する。
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Prisma 7 では接続URLはスキーマではなく prisma.config.ts に書く
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// 組織
+// ---------------------------------------------------------------------------
+
+/// 全国拠点。部署とは独立した軸として持つ（拠点×部署で集計・絞り込みできる）
+model Office {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  sortOrder Int      @default(0)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  employees Employee[]
+
+  @@map("offices")
+}
+
+model Department {
+  id        String   @id @default(cuid())
+  /// 旧「社員マスタ」C列の部署名
+  name      String   @unique
+  sortOrder Int      @default(0)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  employees Employee[]
+
+  @@map("departments")
+}
+
+model Employee {
+  id   String @id @default(cuid())
+  /// 旧「社員マスタ」A列の社員コード。ログインIDを兼ねる
+  code String @unique
+  /// 旧「社員マスタ」B列の氏名
+  name String
+
+  /// Google Workspace 導入時のアカウント紐付け用。現時点では未使用
+  email String? @unique
+
+  /// 所属拠点（札幌・仙台・東京 …）
+  officeId String?
+  office   Office? @relation(fields: [officeId], references: [id], onDelete: SetNull)
+
+  departmentId String?
+  department   Department? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+
+  /// 上長（承認者）。旧版は氏名の文字列一致で判定していたが、ID参照に是正した
+  approverId String?
+  approver   Employee?  @relation("EmployeeApprover", fields: [approverId], references: [id], onDelete: SetNull)
+  subordinates Employee[] @relation("EmployeeApprover")
+
+  /// 承認印に表示する名前。未設定なら name を使う（旧「社員マスタ」I列）
+  stampName String?
+
+  isAdmin  Boolean @default(false)
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  attendanceRecords  AttendanceRecord[]
+  monthlyApprovals   MonthlyApproval[]  @relation("ApprovalTarget")
+  selfConfirmedOf    MonthlyApproval[]  @relation("SelfConfirmedBy")
+  approvedOf         MonthlyApproval[]  @relation("ApprovedBy")
+  compensatoryLeaves CompensatoryLeave[]
+  auditLogs          AuditLog[]
+
+  @@index([officeId])
+  @@index([departmentId])
+  @@index([approverId])
+  @@map("employees")
+}
+
+// ---------------------------------------------------------------------------
+// 打刻
+// ---------------------------------------------------------------------------
+
+/// その日の勤務区分。旧版の「種別」列に相当
+enum DayType {
+  /// 通常勤務
+  WORK
+  /// 有給休暇
+  PAID_LEAVE
+  /// 代休
+  COMPENSATORY_LEAVE
+}
+
+model AttendanceRecord {
+  /// 外部連携の差分同期で使うため、単調増加の連番を持たせる
+  seq Int    @default(autoincrement())
+  id  String @id @default(cuid())
+
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  /// 勤務日（JST基準の日付。時刻は 00:00:00 に正規化して保存する）
+  workDate DateTime @db.Date
+
+  dayType DayType @default(WORK)
+
+  clockInAt  DateTime?
+  clockOutAt DateTime?
+
+  /// 勤務時間（分）。退勤打刻時に算出。日跨ぎ勤務に対応
+  workMinutes Int?
+
+  remarks String?
+
+  /// 打刻時の位置情報 { lat, lng, accuracy }
+  clockInLocation  Json?
+  clockOutLocation Json?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  /// 論理削除。物理削除すると連携先が削除を検知できないため
+  deletedAt DateTime?
+
+  @@unique([employeeId, workDate])
+  @@index([workDate])
+  @@index([updatedAt])
+  @@index([seq])
+  @@map("attendance_records")
+}
+
+// ---------------------------------------------------------------------------
+// 月次承認
+// ---------------------------------------------------------------------------
+
+/// 旧「月次承認記録_個人」シートに相当。
+/// フロー: 未確認 → 本人確認（本人のみ可） → 上長承認（登録された承認者のみ可）
+model MonthlyApproval {
+  id String @id @default(cuid())
+
+  employeeId String
+  employee   Employee @relation("ApprovalTarget", fields: [employeeId], references: [id], onDelete: Cascade)
+
+  /// 対象年月 "YYYY-MM"
+  yearMonth String
+
+  selfConfirmedById String?
+  selfConfirmedBy   Employee? @relation("SelfConfirmedBy", fields: [selfConfirmedById], references: [id], onDelete: SetNull)
+  selfConfirmedAt   DateTime?
+
+  approvedById String?
+  approvedBy   Employee? @relation("ApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+  approvedAt   DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([employeeId, yearMonth])
+  @@index([yearMonth])
+  @@map("monthly_approvals")
+}
+
+// ---------------------------------------------------------------------------
+// 休日・代休
+// ---------------------------------------------------------------------------
+
+enum HolidayType {
+  /// 法定休日
+  LEGAL
+  /// 所定休日（会社休日）
+  COMPANY
+  /// 祝日
+  PUBLIC
+}
+
+/// 旧「設定_休日」シートに相当
+model HolidaySetting {
+  id   String      @id @default(cuid())
+  date DateTime    @unique @db.Date
+  type HolidayType @default(COMPANY)
+  name String?
+
+  /// Googleカレンダー連携時の同期キー。現時点では未使用
+  externalId String? @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([date])
+  @@map("holiday_settings")
+}
+
+enum CompensatoryLeaveStatus {
+  /// 付与済み・未消化
+  AVAILABLE
+  /// 消化済み
+  USED
+  /// 失効
+  EXPIRED
+}
+
+model CompensatoryLeave {
+  id String @id @default(cuid())
+
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  /// 代休の発生日（休日出勤した日）
+  earnedDate DateTime  @db.Date
+  /// 代休を取得した日
+  usedDate   DateTime? @db.Date
+
+  status CompensatoryLeaveStatus @default(AVAILABLE)
+  note   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([employeeId, status])
+  @@map("compensatory_leaves")
+}
+
+// ---------------------------------------------------------------------------
+// 外部連携・監査
+// ---------------------------------------------------------------------------
+
+/// 外部システム（給与計算等）向けAPIキー。平文は発行時にしか表示しない
+model ApiKey {
+  id   String @id @default(cuid())
+  name String
+
+  /// SHA-256 ハッシュのみ保存
+  keyHash String @unique
+  /// キーの先頭数文字。管理画面での識別用
+  keyPrefix String
+
+  /// 許可スコープ 例: ["attendance:read"]
+  scopes String[]
+
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("api_keys")
+}
+
+model AuditLog {
+  id String @id @default(cuid())
+
+  /// 操作者。外部APIキー経由の場合は null
+  actorEmployeeId String?
+  actor           Employee? @relation(fields: [actorEmployeeId], references: [id], onDelete: SetNull)
+  /// 外部APIキー経由の場合に記録
+  actorApiKeyId   String?
+
+  /// 例: "attendance.clock_in", "approval.approve"
+  action     String
+  targetType String?
+  targetId   String?
+  payload    Json?
+
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([action])
+  @@map("audit_logs")
+}

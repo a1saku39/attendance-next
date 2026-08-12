@@ -1,0 +1,8 @@
+# PC ごとの改行コード差で不要な差分が出ないよう正規化する
+* text=auto eol=lf
+
+# バイナリ扱い
+*.png binary
+*.jpg binary
+*.ico binary
+*.pdf binary
