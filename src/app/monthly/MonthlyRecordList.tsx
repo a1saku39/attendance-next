@@ -38,9 +38,8 @@ export function MonthlyRecordList({
   const blankRow: EditableRow = {
     date: monthRange.min,
     dayType: 'WORK',
-    clockIn: '',
-    clockOut: '',
     remarks: '',
+    sessions: [],
   };
 
   return (
@@ -92,14 +91,30 @@ export function MonthlyRecordList({
                         </span>
                       ) : null}
                     </p>
-                    <p className="mt-0.5 text-xs tabular-nums text-slate-500">
-                      {r.dayType === 'WORK'
-                        ? `${r.clockIn || '—'} → ${r.clockOut || (r.incomplete ? '未退勤' : '—')}${
-                            r.workMinutes ? ` / ${r.workMinutes}` : ''
-                          }`
-                        : '時刻なし'}
-                      {r.remarks ? ` / ${r.remarks}` : ''}
-                    </p>
+                    {/* 同じ日に複数回勤務することがあるので1回ずつ並べる */}
+                    <div className="mt-0.5 text-xs text-slate-500">
+                      {r.dayType !== 'WORK' ? (
+                        <p>時刻なし</p>
+                      ) : r.sessions.length === 0 ? (
+                        <p>打刻なし</p>
+                      ) : (
+                        <ul className="space-y-0.5 tabular-nums">
+                          {r.sessions.map((s) => (
+                            <li key={s.id}>
+                              {s.clockIn || '—'} →{' '}
+                              {s.clockOut || (s.clockIn ? '未退勤' : '—')}
+                              {s.workMinutes ? ` / ${s.workMinutes}` : ''}
+                              {s.kind === 'EMERGENCY' ? (
+                                <span className="ml-1.5 rounded-full bg-rose-100 px-1.5 py-0.5 text-rose-700">
+                                  緊急
+                                </span>
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {r.remarks ? <p className="mt-0.5">{r.remarks}</p> : null}
+                    </div>
                   </div>
 
                   {!locked ? (

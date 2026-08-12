@@ -58,11 +58,16 @@ export default async function MonthlyPage({ searchParams }: PageProps<'/monthly'
     weekday: WEEKDAYS[r.workDate.getUTCDay()],
     isHoliday: resolveHoliday(r.workDate, holidays) !== null,
     dayType: r.dayType,
-    clockIn: r.clockInAt ? formatJstTime(r.clockInAt) : '',
-    clockOut: r.clockOutAt ? formatJstTime(r.clockOutAt) : '',
     workMinutes: formatMinutes(r.workMinutes),
     remarks: r.remarks ?? '',
-    incomplete: Boolean(r.clockInAt && !r.clockOutAt),
+    incomplete: r.sessions.some((s) => s.clockInAt && !s.clockOutAt),
+    sessions: r.sessions.map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      clockIn: s.clockInAt ? formatJstTime(s.clockInAt) : '',
+      clockOut: s.clockOutAt ? formatJstTime(s.clockOutAt) : '',
+      workMinutes: formatMinutes(s.workMinutes),
+    })),
   }));
 
   return (

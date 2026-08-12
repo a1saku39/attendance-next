@@ -4,16 +4,28 @@
  * 旧GAS版 Code.gs:491 updateOrAppendRow に相当する処理を、
  * スプレッドシートの行走査ではなく DB の一意制約 (employeeId, workDate) で担保する。
  *
+ * 【1日の記録と、1回の勤務を分けている理由】
+ * 同じ日に緊急で呼び出されて再度勤務することがあるため、
+ * 1日を1組の出退勤では表せない。
+ * 日の情報（勤務区分・備考・合計）は AttendanceRecord に、
+ * 1回ごとの出退勤は AttendanceSession に持たせている。
+ * 「1社員1日1行」という旧版の重複行対策はそのまま維持される。
+ *
  * 【旧版からの意図的な挙動変更】
  * 旧版は退勤打刻を「打刻時刻の日付」の行に書いていたため、
  * 22:00 出勤 → 翌 06:00 退勤 のような日跨ぎ勤務では
  * 出勤と退勤が別々の行に分かれ、勤務時間が計算できなかった。
- * （同一行に両方ある場合だけ数式 IF(退勤<出勤,1,0) で 24h 加算していた）
  *
- * 新実装では退勤時に「未退勤の記録」を当日 → 前日の順に探して閉じるため、
- * 日跨ぎ勤務が正しく1件の記録にまとまる。
+ * 新実装では退勤時に「退勤していないセッション」を当日 → 前日の順に探して閉じるため、
+ * 日跨ぎ勤務が正しく1件の勤務としてまとまる。
  */
-import { Prisma, type AttendanceRecord, type DayType } from '@prisma/client';
+import {
+  Prisma,
+  type AttendanceRecord,
+  type AttendanceSession,
+  type DayType,
+  type SessionKind,
+} from '@prisma/client';
 import { prisma } from '../db';
 import { calcWorkMinutes, toJstDateOnly, yearMonthRange } from '@/lib/time';
 
@@ -24,15 +36,21 @@ export type GeoLocation = {
   accuracy?: number;
 };
 
+export type RecordWithSessions = AttendanceRecord & { sessions: AttendanceSession[] };
+
 export type ClockInput = {
   employeeId: string;
   /** 打刻時刻。未指定なら現在時刻 */
   at?: Date;
   remarks?: string | null;
   location?: GeoLocation | null;
+  /** 緊急出動として記録する場合に EMERGENCY を指定する */
+  kind?: SessionKind;
 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+const sessionOrder = { orderBy: { clockInAt: 'asc' } } as const;
 
 function previousDay(date: Date): Date {
   return new Date(date.getTime() - DAY_MS);
@@ -43,111 +61,153 @@ function toJson(location: GeoLocation | null | undefined) {
 }
 
 /**
- * 出勤打刻。
- * 同じ日に既に出勤記録がある場合は上書きせず、既存の記録をそのまま返す。
- * （二重打刻で最初の出勤時刻が失われるのを防ぐ。旧版も同様の配慮をしていた）
+ * その日の合計勤務時間を各セッションから計算して書き戻す。
+ *
+ * 合計を保持しているのは集計や外部連携で毎回セッションを畳まずに済ませるため。
+ * 値が食い違わないよう、更新はこの関数だけで行う。
  */
-export async function clockIn(input: ClockInput): Promise<AttendanceRecord> {
+async function recalcDayTotal(
+  tx: Prisma.TransactionClient,
+  recordId: string
+): Promise<RecordWithSessions> {
+  const sessions = await tx.attendanceSession.findMany({
+    where: { attendanceRecordId: recordId },
+  });
+
+  const minutes = sessions.reduce<number | null>(
+    (sum, s) => (s.workMinutes == null ? sum : (sum ?? 0) + s.workMinutes),
+    null
+  );
+
+  return tx.attendanceRecord.update({
+    where: { id: recordId },
+    data: { workMinutes: minutes },
+    include: { sessions: sessionOrder },
+  });
+}
+
+/** その日の記録を用意する（無ければ作る） */
+async function ensureRecord(
+  tx: Prisma.TransactionClient,
+  employeeId: string,
+  workDate: Date,
+  remarks?: string | null
+): Promise<AttendanceRecord> {
+  return tx.attendanceRecord.upsert({
+    where: { employeeId_workDate: { employeeId, workDate } },
+    create: {
+      employeeId,
+      workDate,
+      dayType: 'WORK',
+      remarks: remarks ?? null,
+    },
+    update: {
+      ...(remarks != null ? { remarks } : {}),
+      deletedAt: null,
+    },
+  });
+}
+
+/**
+ * 出勤打刻。
+ *
+ * 退勤していないセッションが既にある場合は新しく作らない。
+ * 二重に押しても最初の出勤時刻が失われないようにするため（旧版も同様の配慮をしていた）。
+ * 退勤済みのあとに押した場合は、緊急出動などの2回目の勤務として新しいセッションを作る。
+ */
+export async function clockIn(input: ClockInput): Promise<RecordWithSessions> {
   const at = input.at ?? new Date();
   const workDate = toJstDateOnly(at);
 
-  const existing = await prisma.attendanceRecord.findUnique({
-    where: { employeeId_workDate: { employeeId: input.employeeId, workDate } },
-  });
+  return prisma.$transaction(async (tx) => {
+    const record = await ensureRecord(tx, input.employeeId, workDate, input.remarks);
 
-  if (existing?.clockInAt) {
-    // 既に出勤済み。備考だけは追記を許す
-    if (input.remarks != null && input.remarks !== existing.remarks) {
-      return prisma.attendanceRecord.update({
-        where: { id: existing.id },
-        data: { remarks: input.remarks },
+    const open = await tx.attendanceSession.findFirst({
+      where: {
+        attendanceRecordId: record.id,
+        clockInAt: { not: null },
+        clockOutAt: null,
+      },
+    });
+
+    if (open) {
+      // 既に勤務中。二重打刻で最初の出勤時刻を失わないよう何もしない
+      return tx.attendanceRecord.findUniqueOrThrow({
+        where: { id: record.id },
+        include: { sessions: sessionOrder },
       });
     }
-    return existing;
-  }
 
-  return prisma.attendanceRecord.upsert({
-    where: { employeeId_workDate: { employeeId: input.employeeId, workDate } },
-    create: {
-      employeeId: input.employeeId,
-      workDate,
-      dayType: 'WORK',
-      clockInAt: at,
-      clockInLocation: toJson(input.location),
-      remarks: input.remarks ?? null,
-    },
-    update: {
-      clockInAt: at,
-      clockInLocation: toJson(input.location),
-      ...(input.remarks != null ? { remarks: input.remarks } : {}),
-      deletedAt: null,
-    },
+    await tx.attendanceSession.create({
+      data: {
+        attendanceRecordId: record.id,
+        kind: input.kind ?? 'REGULAR',
+        clockInAt: at,
+        clockInLocation: toJson(input.location),
+      },
+    });
+
+    return recalcDayTotal(tx, record.id);
   });
 }
 
 /**
  * 退勤打刻。
- * 未退勤の記録を「当日 → 前日」の順に探して閉じる（日跨ぎ勤務対応）。
- * どちらにも未退勤の記録がなければ、当日の記録として退勤時刻のみを残す。
+ * 退勤していないセッションを「当日 → 前日」の順に探して閉じる（日跨ぎ勤務対応）。
+ * どちらにも無ければ、当日に退勤時刻だけのセッションを残して後から直せるようにする。
  */
-export async function clockOut(input: ClockInput): Promise<AttendanceRecord> {
+export async function clockOut(input: ClockInput): Promise<RecordWithSessions> {
   const at = input.at ?? new Date();
   const today = toJstDateOnly(at);
 
-  const target = await findOpenRecord(input.employeeId, today);
+  return prisma.$transaction(async (tx) => {
+    const open = await tx.attendanceSession.findFirst({
+      where: {
+        clockInAt: { not: null },
+        clockOutAt: null,
+        attendanceRecord: {
+          employeeId: input.employeeId,
+          workDate: { in: [today, previousDay(today)] },
+          deletedAt: null,
+        },
+      },
+      orderBy: { attendanceRecord: { workDate: 'desc' } },
+    });
 
-  if (target) {
-    return prisma.attendanceRecord.update({
-      where: { id: target.id },
+    if (open) {
+      await tx.attendanceSession.update({
+        where: { id: open.id },
+        data: {
+          clockOutAt: at,
+          clockOutLocation: toJson(input.location),
+          workMinutes: calcWorkMinutes(open.clockInAt, at),
+        },
+      });
+
+      if (input.remarks != null) {
+        await tx.attendanceRecord.update({
+          where: { id: open.attendanceRecordId },
+          data: { remarks: input.remarks },
+        });
+      }
+
+      return recalcDayTotal(tx, open.attendanceRecordId);
+    }
+
+    // 出勤打刻がないまま退勤だけ押されたケース。記録は残し、後から修正できるようにする
+    const record = await ensureRecord(tx, input.employeeId, today, input.remarks);
+
+    await tx.attendanceSession.create({
       data: {
+        attendanceRecordId: record.id,
+        kind: input.kind ?? 'REGULAR',
         clockOutAt: at,
         clockOutLocation: toJson(input.location),
-        workMinutes: calcWorkMinutes(target.clockInAt, at),
-        ...(input.remarks != null ? { remarks: input.remarks } : {}),
       },
     });
-  }
 
-  // 出勤打刻がないまま退勤だけ押されたケース。記録は残し、後から修正できるようにする
-  return prisma.attendanceRecord.upsert({
-    where: { employeeId_workDate: { employeeId: input.employeeId, workDate: today } },
-    create: {
-      employeeId: input.employeeId,
-      workDate: today,
-      dayType: 'WORK',
-      clockOutAt: at,
-      clockOutLocation: toJson(input.location),
-      remarks: input.remarks ?? null,
-    },
-    update: {
-      clockOutAt: at,
-      clockOutLocation: toJson(input.location),
-      ...(input.remarks != null ? { remarks: input.remarks } : {}),
-      deletedAt: null,
-    },
+    return recalcDayTotal(tx, record.id);
   });
-}
-
-/**
- * 未退勤（出勤済みかつ退勤未記録）の記録を探す。
- * 当日を優先し、なければ前日を見る。
- */
-async function findOpenRecord(
-  employeeId: string,
-  today: Date
-): Promise<AttendanceRecord | null> {
-  const candidates = await prisma.attendanceRecord.findMany({
-    where: {
-      employeeId,
-      workDate: { in: [today, previousDay(today)] },
-      clockInAt: { not: null },
-      clockOutAt: null,
-      deletedAt: null,
-    },
-    orderBy: { workDate: 'desc' },
-  });
-
-  return candidates[0] ?? null;
 }
 
 /**
@@ -159,26 +219,25 @@ export async function recordLeave(params: {
   date: Date;
   dayType: Extract<DayType, 'PAID_LEAVE' | 'COMPENSATORY_LEAVE'>;
   remarks?: string | null;
-}): Promise<AttendanceRecord> {
+}): Promise<RecordWithSessions> {
   const workDate = toJstDateOnly(params.date);
 
-  return prisma.attendanceRecord.upsert({
-    where: { employeeId_workDate: { employeeId: params.employeeId, workDate } },
-    create: {
-      employeeId: params.employeeId,
-      workDate,
-      dayType: params.dayType,
-      remarks: params.remarks ?? null,
-    },
-    update: {
-      dayType: params.dayType,
-      // 休暇に切り替えるので勤務時刻は消す
-      clockInAt: null,
-      clockOutAt: null,
-      workMinutes: null,
-      ...(params.remarks != null ? { remarks: params.remarks } : {}),
-      deletedAt: null,
-    },
+  return prisma.$transaction(async (tx) => {
+    const record = await ensureRecord(tx, params.employeeId, workDate, params.remarks);
+
+    // 休暇に切り替えるので勤務時刻は消す
+    await tx.attendanceSession.deleteMany({ where: { attendanceRecordId: record.id } });
+
+    return tx.attendanceRecord.update({
+      where: { id: record.id },
+      data: {
+        dayType: params.dayType,
+        workMinutes: null,
+        ...(params.remarks != null ? { remarks: params.remarks } : {}),
+        deletedAt: null,
+      },
+      include: { sessions: sessionOrder },
+    });
   });
 }
 
@@ -186,13 +245,14 @@ export async function recordLeave(params: {
 export async function getRecordForDate(
   employeeId: string,
   date: Date
-): Promise<AttendanceRecord | null> {
+): Promise<RecordWithSessions | null> {
   return prisma.attendanceRecord.findFirst({
     where: {
       employeeId,
       workDate: toJstDateOnly(date),
       deletedAt: null,
     },
+    include: { sessions: sessionOrder },
   });
 }
 
@@ -200,7 +260,7 @@ export async function getRecordForDate(
 export async function getMonthlyRecords(
   employeeId: string,
   yearMonth: string
-): Promise<AttendanceRecord[]> {
+): Promise<RecordWithSessions[]> {
   const { start, end } = yearMonthRange(yearMonth);
 
   return prisma.attendanceRecord.findMany({
@@ -210,7 +270,15 @@ export async function getMonthlyRecords(
       deletedAt: null,
     },
     orderBy: { workDate: 'asc' },
+    include: { sessions: sessionOrder },
   });
+}
+
+/** 勤務中のセッション（打刻画面のボタン表示に使う） */
+export function openSessionOf(
+  record: Pick<RecordWithSessions, 'sessions'> | null
+): AttendanceSession | null {
+  return record?.sessions.find((s) => s.clockInAt && !s.clockOutAt) ?? null;
 }
 
 /** 月次の集計値。承認画面のサマリ表示に使う */
@@ -221,15 +289,20 @@ export type MonthlySummary = {
   compensatoryLeaveDays: number;
   /** 出勤打刻はあるが退勤打刻がない日数。承認前に潰すべき件数 */
   incompleteDays: number;
+  /** 緊急出動の回数と時間。合計に含めたうえで内訳として出す */
+  emergencyCount: number;
+  emergencyMinutes: number;
 };
 
-export function summarize(records: ReadonlyArray<AttendanceRecord>): MonthlySummary {
+export function summarize(records: ReadonlyArray<RecordWithSessions>): MonthlySummary {
   const summary: MonthlySummary = {
     workDays: 0,
     totalWorkMinutes: 0,
     paidLeaveDays: 0,
     compensatoryLeaveDays: 0,
     incompleteDays: 0,
+    emergencyCount: 0,
+    emergencyMinutes: 0,
   };
 
   for (const r of records) {
@@ -242,50 +315,95 @@ export function summarize(records: ReadonlyArray<AttendanceRecord>): MonthlySumm
       continue;
     }
 
-    if (r.clockInAt) summary.workDays += 1;
+    if (r.sessions.some((s) => s.clockInAt)) summary.workDays += 1;
     if (r.workMinutes) summary.totalWorkMinutes += r.workMinutes;
-    if (r.clockInAt && !r.clockOutAt) summary.incompleteDays += 1;
+    if (r.sessions.some((s) => s.clockInAt && !s.clockOutAt)) summary.incompleteDays += 1;
+
+    for (const s of r.sessions) {
+      if (s.kind !== 'EMERGENCY') continue;
+      summary.emergencyCount += 1;
+      if (s.workMinutes) summary.emergencyMinutes += s.workMinutes;
+    }
   }
 
   return summary;
 }
 
+// ---------------------------------------------------------------------------
+// 修正（本人・管理者による訂正）
+// ---------------------------------------------------------------------------
+
+export type SessionInput = {
+  /** 既存セッションを直す場合に指定。未指定なら新しい勤務として追加する */
+  id?: string;
+  kind: SessionKind;
+  clockInAt: Date | null;
+  clockOutAt: Date | null;
+  note?: string | null;
+};
+
 /**
- * 打刻の手動修正（管理者・本人による訂正）。
- * 旧GAS版 Code.gs:337 updateDailyAttendance に相当。
+ * 1日分をまとめて置き換える。
+ * 旧GAS版 Code.gs:337 updateDailyAttendance に相当するが、
+ * 1日に複数の勤務を持てるようになったためセッションの一覧を受け取る。
+ *
+ * 渡されなかった既存セッションは削除される（画面の内容がそのまま反映される）。
  */
 export async function updateRecord(params: {
   employeeId: string;
   date: Date;
-  clockInAt?: Date | null;
-  clockOutAt?: Date | null;
   dayType?: DayType;
   remarks?: string | null;
-}): Promise<AttendanceRecord> {
+  sessions: ReadonlyArray<SessionInput>;
+}): Promise<RecordWithSessions> {
   const workDate = toJstDateOnly(params.date);
+  const dayType = params.dayType ?? 'WORK';
+  // 休暇の日に勤務時刻が残っていると集計がおかしくなるので落とす
+  const sessions = dayType === 'WORK' ? params.sessions : [];
 
-  const clockInAt = params.clockInAt ?? null;
-  const clockOutAt = params.clockOutAt ?? null;
+  return prisma.$transaction(async (tx) => {
+    const record = await tx.attendanceRecord.upsert({
+      where: { employeeId_workDate: { employeeId: params.employeeId, workDate } },
+      create: {
+        employeeId: params.employeeId,
+        workDate,
+        dayType,
+        remarks: params.remarks ?? null,
+      },
+      update: {
+        dayType,
+        ...(params.remarks !== undefined ? { remarks: params.remarks } : {}),
+        deletedAt: null,
+      },
+    });
 
-  return prisma.attendanceRecord.upsert({
-    where: { employeeId_workDate: { employeeId: params.employeeId, workDate } },
-    create: {
-      employeeId: params.employeeId,
-      workDate,
-      dayType: params.dayType ?? 'WORK',
-      clockInAt,
-      clockOutAt,
-      workMinutes: calcWorkMinutes(clockInAt, clockOutAt),
-      remarks: params.remarks ?? null,
-    },
-    update: {
-      ...(params.dayType ? { dayType: params.dayType } : {}),
-      clockInAt,
-      clockOutAt,
-      workMinutes: calcWorkMinutes(clockInAt, clockOutAt),
-      ...(params.remarks !== undefined ? { remarks: params.remarks } : {}),
-      deletedAt: null,
-    },
+    const keepIds = sessions.map((s) => s.id).filter((id): id is string => Boolean(id));
+    await tx.attendanceSession.deleteMany({
+      where: {
+        attendanceRecordId: record.id,
+        ...(keepIds.length > 0 ? { id: { notIn: keepIds } } : {}),
+      },
+    });
+
+    for (const s of sessions) {
+      const data = {
+        kind: s.kind,
+        clockInAt: s.clockInAt,
+        clockOutAt: s.clockOutAt,
+        workMinutes: calcWorkMinutes(s.clockInAt, s.clockOutAt),
+        note: s.note ?? null,
+      };
+
+      if (s.id) {
+        await tx.attendanceSession.update({ where: { id: s.id }, data });
+      } else {
+        await tx.attendanceSession.create({
+          data: { attendanceRecordId: record.id, ...data },
+        });
+      }
+    }
+
+    return recalcDayTotal(tx, record.id);
   });
 }
 

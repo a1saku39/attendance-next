@@ -395,26 +395,38 @@ async function importAttendance(registry: EmployeeRegistry): Promise<number> {
       where: { employeeId_workDate: { employeeId, workDate } },
     });
 
-    await prisma.attendanceRecord.upsert({
+    const saved = await prisma.attendanceRecord.upsert({
       where: { employeeId_workDate: { employeeId, workDate } },
       create: {
         employeeId,
         workDate,
         dayType: rec.dayType,
-        clockInAt: rec.clockInAt,
-        clockOutAt: rec.clockOutAt,
         workMinutes,
         remarks: rec.remarks,
       },
       update: {
         dayType: rec.dayType,
-        clockInAt: rec.clockInAt,
-        clockOutAt: rec.clockOutAt,
         workMinutes,
         remarks: rec.remarks,
         deletedAt: null,
       },
     });
+
+    // 旧版は1日に1組の出退勤しか持てなかったため、勤務は1回分として取り込む。
+    // 何度流しても増えないよう、いったん消してから作り直す。
+    await prisma.attendanceSession.deleteMany({ where: { attendanceRecordId: saved.id } });
+
+    if (rec.clockInAt || rec.clockOutAt) {
+      await prisma.attendanceSession.create({
+        data: {
+          attendanceRecordId: saved.id,
+          kind: 'REGULAR',
+          clockInAt: rec.clockInAt,
+          clockOutAt: rec.clockOutAt,
+          workMinutes,
+        },
+      });
+    }
 
     if (existing) report.updated += 1;
     else report.created += 1;

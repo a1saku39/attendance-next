@@ -19,6 +19,7 @@ import { getStatus, revokeSelfConfirm } from '../services/approval';
 import { record as auditRecord } from '../services/audit';
 import { getCurrentEmployee } from '../auth/session';
 import type { ActionState } from './state';
+import type { SessionInput } from '../services/attendance';
 import { parseJstDate, parseJstLocalDateTime } from '@/lib/time';
 
 /** 位置情報。取得できない端末・拒否された場合は空で送られてくる */
@@ -88,15 +89,21 @@ export async function clockInAction(
 
   const location = parseLocation(formData);
 
+  // 押されたボタンで通常の出勤か緊急出動かが決まる
+  const emergency = formData.get('intent') === 'emergency';
+
   const result = await withEmployee((employeeId) =>
     clockIn({
       employeeId,
       at: parseJstLocalDateTime(parsed.data.at),
       remarks: parsed.data.remarks || null,
       location,
+      kind: emergency ? 'EMERGENCY' : 'REGULAR',
     })
   );
-  return result.error ? result : { error: null, message: '出勤を記録しました。' };
+  return result.error
+    ? result
+    : { error: null, message: emergency ? '緊急出動の開始を記録しました。' : '出勤を記録しました。' };
 }
 
 export async function clockOutAction(
@@ -134,7 +141,7 @@ export async function stampAction(
   formData: FormData
 ): Promise<ActionState> {
   const intent = formData.get('intent');
-  if (intent === 'in') return clockInAction(prev, formData);
+  if (intent === 'in' || intent === 'emergency') return clockInAction(prev, formData);
   if (intent === 'out') return clockOutAction(prev, formData);
   return { error: '操作を判別できませんでした。', message: null };
 }
@@ -188,11 +195,50 @@ export async function recordLeaveAction(
 const editSchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日付を指定してください。'),
   dayType: z.enum(['WORK', 'PAID_LEAVE', 'COMPENSATORY_LEAVE']),
-  /** "HH:mm"。空欄は「打刻なし」の意味 */
-  clockIn: z.string().regex(/^(\d{2}:\d{2})?$/, '出勤時刻の形式が不正です。').optional(),
-  clockOut: z.string().regex(/^(\d{2}:\d{2})?$/, '退勤時刻の形式が不正です。').optional(),
   remarks: z.string().trim().max(500, '備考は500文字以内で入力してください。').optional(),
 });
+
+const TIME = /^(\d{2}:\d{2})?$/;
+
+/**
+ * 画面から送られた勤務の一覧を組み立てる。
+ * 同じ日に複数回の勤務（緊急出動）を持てるため、各項目は同じ数だけ並んで送られてくる。
+ * 出勤も退勤も空の行は「消したい行」とみなして落とす。
+ */
+function parseSessions(
+  formData: FormData,
+  date: string
+): { sessions: SessionInput[]; error: string | null } {
+  const ids = formData.getAll('sessionId').map(String);
+  const kinds = formData.getAll('sessionKind').map(String);
+  const ins = formData.getAll('sessionIn').map(String);
+  const outs = formData.getAll('sessionOut').map(String);
+
+  const sessions: SessionInput[] = [];
+
+  for (let i = 0; i < ins.length; i++) {
+    const inTime = (ins[i] ?? '').trim();
+    const outTime = (outs[i] ?? '').trim();
+
+    if (!inTime && !outTime) continue;
+
+    if (!TIME.test(inTime) || !TIME.test(outTime)) {
+      return { sessions: [], error: '時刻の形式が正しくありません。' };
+    }
+    if (!inTime && outTime) {
+      return { sessions: [], error: '退勤だけの行があります。出勤時刻も入れてください。' };
+    }
+
+    sessions.push({
+      id: ids[i] || undefined,
+      kind: kinds[i] === 'EMERGENCY' ? 'EMERGENCY' : 'REGULAR',
+      clockInAt: inTime ? (parseJstLocalDateTime(`${date}T${inTime}`) ?? null) : null,
+      clockOutAt: outTime ? (parseJstLocalDateTime(`${date}T${outTime}`) ?? null) : null,
+    });
+  }
+
+  return { sessions, error: null };
+}
 
 /**
  * 編集してよい状態か確かめる。
@@ -217,8 +263,6 @@ export async function updateOwnRecordAction(
   const parsed = editSchema.safeParse({
     date: formData.get('date'),
     dayType: formData.get('dayType'),
-    clockIn: formData.get('clockIn') ?? '',
-    clockOut: formData.get('clockOut') ?? '',
     remarks: formData.get('remarks') ?? undefined,
   });
   if (!parsed.success) {
@@ -230,7 +274,7 @@ export async function updateOwnRecordAction(
     return { error: 'ログインの有効期限が切れました。再度ログインしてください。', message: null };
   }
 
-  const { date, dayType, clockIn, clockOut, remarks } = parsed.data;
+  const { date, dayType, remarks } = parsed.data;
   const yearMonth = date.slice(0, 7);
 
   const editable = await checkEditable(employee.id, yearMonth);
@@ -239,23 +283,16 @@ export async function updateOwnRecordAction(
   const workDate = parseJstDate(date);
   if (!workDate) return { error: '日付を正しく指定してください。', message: null };
 
-  // 休暇の日に勤務時刻が残っていると集計がおかしくなるので落とす
-  const isLeave = dayType !== 'WORK';
-  const clockInAt = isLeave ? null : (parseJstLocalDateTime(clockIn ? `${date}T${clockIn}` : '') ?? null);
-  const clockOutAt = isLeave ? null : (parseJstLocalDateTime(clockOut ? `${date}T${clockOut}` : '') ?? null);
-
-  if (!isLeave && !clockInAt && clockOutAt) {
-    return { error: '退勤だけを記録する場合も出勤時刻を入れてください。', message: null };
-  }
+  const { sessions, error: sessionError } = parseSessions(formData, date);
+  if (sessionError) return { error: sessionError, message: null };
 
   try {
     const saved = await updateRecord({
       employeeId: employee.id,
       date: workDate,
       dayType,
-      clockInAt,
-      clockOutAt,
       remarks: remarks || null,
+      sessions,
     });
 
     // 内容が変わった以上、押してあった担当者印は外す
@@ -272,7 +309,7 @@ export async function updateOwnRecordAction(
       action: 'attendance.update',
       targetType: 'AttendanceRecord',
       targetId: saved.id,
-      payload: { date, dayType, clockIn: clockIn || null, clockOut: clockOut || null },
+      payload: { date, dayType, sessions: sessions.length },
     });
 
     revalidatePath('/monthly');

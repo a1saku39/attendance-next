@@ -1,6 +1,6 @@
 'use client';
 
-import { useActionState } from 'react';
+import { useActionState, useState } from 'react';
 import { useFormStatus } from 'react-dom';
 import {
   deleteOwnRecordAction,
@@ -8,13 +8,25 @@ import {
 } from '@/server/actions/attendance';
 import { initialActionState } from '@/server/actions/state';
 
+export type SessionRow = {
+  id: string;
+  kind: 'REGULAR' | 'EMERGENCY';
+  clockIn: string;
+  clockOut: string;
+  workMinutes: string;
+};
+
 export type EditableRow = {
   date: string;
   dayType: 'WORK' | 'PAID_LEAVE' | 'COMPENSATORY_LEAVE';
-  clockIn: string;
-  clockOut: string;
   remarks: string;
+  sessions: SessionRow[];
 };
+
+/** 新しく足す勤務の行。id が空なら新規として登録される */
+function blankSession(): SessionRow {
+  return { id: '', kind: 'REGULAR', clockIn: '', clockOut: '', workMinutes: '' };
+}
 
 function Saving({ label }: { label: string }) {
   const { pending } = useFormStatus();
@@ -63,6 +75,9 @@ function Notice({ error, message }: { error: string | null; message: string | nu
 /**
  * 打刻の修正フォーム。
  *
+ * 同じ日に緊急出動で複数回勤務することがあるため、勤務を何行でも持てる。
+ * 出勤も退勤も空にした行は保存時に削除される。
+ *
  * 既存の日を直す場合は date を固定し、打ち忘れた日を足す場合は
  * 日付も選べるようにする（allowDateChange）。
  */
@@ -83,6 +98,10 @@ export function RecordEditForm({
   const [deleteState, deleteAction] = useActionState(
     deleteOwnRecordAction,
     initialActionState
+  );
+
+  const [sessions, setSessions] = useState<SessionRow[]>(
+    row.sessions.length > 0 ? row.sessions : [blankSession()]
   );
 
   return (
@@ -111,62 +130,111 @@ export function RecordEditForm({
           <input type="hidden" name="date" value={row.date} />
         )}
 
-        <div className="grid gap-3 sm:grid-cols-3">
-          <div>
-            <label
-              htmlFor={`dayType-${row.date}`}
-              className="block text-sm font-medium text-slate-700"
-            >
-              区分
-            </label>
-            <select
-              id={`dayType-${row.date}`}
-              name="dayType"
-              defaultValue={row.dayType}
-              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 outline-none focus:border-slate-900"
-            >
-              <option value="WORK">通常勤務</option>
-              <option value="PAID_LEAVE">有給休暇</option>
-              <option value="COMPENSATORY_LEAVE">代休</option>
-            </select>
-          </div>
-
-          <div>
-            <label
-              htmlFor={`clockIn-${row.date}`}
-              className="block text-sm font-medium text-slate-700"
-            >
-              出勤
-            </label>
-            <input
-              id={`clockIn-${row.date}`}
-              name="clockIn"
-              type="time"
-              defaultValue={row.clockIn}
-              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 outline-none focus:border-slate-900"
-            />
-          </div>
-
-          <div>
-            <label
-              htmlFor={`clockOut-${row.date}`}
-              className="block text-sm font-medium text-slate-700"
-            >
-              退勤
-            </label>
-            <input
-              id={`clockOut-${row.date}`}
-              name="clockOut"
-              type="time"
-              defaultValue={row.clockOut}
-              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 outline-none focus:border-slate-900"
-            />
-          </div>
+        <div>
+          <label
+            htmlFor={`dayType-${row.date}`}
+            className="block text-sm font-medium text-slate-700"
+          >
+            区分
+          </label>
+          <select
+            id={`dayType-${row.date}`}
+            name="dayType"
+            defaultValue={row.dayType}
+            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 outline-none focus:border-slate-900 sm:w-48"
+          >
+            <option value="WORK">通常勤務</option>
+            <option value="PAID_LEAVE">有給休暇</option>
+            <option value="COMPENSATORY_LEAVE">代休</option>
+          </select>
+          <p className="mt-1 text-xs text-slate-500">
+            有給・代休を選ぶと、下の勤務時刻は記録されません。
+          </p>
         </div>
+
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-medium text-slate-700">勤務</legend>
+
+          {sessions.map((s, i) => (
+            <div
+              key={`${s.id}-${i}`}
+              className="grid gap-2 rounded-lg bg-slate-50 p-3 sm:grid-cols-[8rem_1fr_1fr_auto] sm:items-end"
+            >
+              <input type="hidden" name="sessionId" value={s.id} />
+
+              <div>
+                <label
+                  htmlFor={`kind-${row.date}-${i}`}
+                  className="block text-xs text-slate-500"
+                >
+                  種別
+                </label>
+                <select
+                  id={`kind-${row.date}-${i}`}
+                  name="sessionKind"
+                  defaultValue={s.kind}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 outline-none focus:border-slate-900"
+                >
+                  <option value="REGULAR">通常</option>
+                  <option value="EMERGENCY">緊急出動</option>
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`in-${row.date}-${i}`}
+                  className="block text-xs text-slate-500"
+                >
+                  出勤
+                </label>
+                <input
+                  id={`in-${row.date}-${i}`}
+                  name="sessionIn"
+                  type="time"
+                  defaultValue={s.clockIn}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 outline-none focus:border-slate-900"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`out-${row.date}-${i}`}
+                  className="block text-xs text-slate-500"
+                >
+                  退勤
+                </label>
+                <input
+                  id={`out-${row.date}-${i}`}
+                  name="sessionOut"
+                  type="time"
+                  defaultValue={s.clockOut}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 outline-none focus:border-slate-900"
+                />
+              </div>
+
+              {sessions.length > 1 ? (
+                <button
+                  type="button"
+                  onClick={() => setSessions(sessions.filter((_, idx) => idx !== i))}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-600 transition-colors hover:bg-slate-100"
+                >
+                  この勤務を消す
+                </button>
+              ) : null}
+            </div>
+          ))}
+
+          <button
+            type="button"
+            onClick={() => setSessions([...sessions, blankSession()])}
+            className="text-sm text-slate-600 underline underline-offset-2"
+          >
+            勤務を追加する（緊急出動など）
+          </button>
+        </fieldset>
 
         <p className="text-xs text-slate-500">
           夜勤で日付をまたぐ場合も、出勤した日の行に「22:00 → 06:00」のように入れてください。
-          有給・代休を選ぶと時刻は記録されません。
         </p>
 
         <div>

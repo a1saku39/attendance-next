@@ -25,14 +25,22 @@ function Notice({ error, message }: { error: string | null; message: string | nu
   return null;
 }
 
+const TONE = {
+  in: 'bg-emerald-600 hover:bg-emerald-700',
+  out: 'bg-orange-600 hover:bg-orange-700',
+  emergency: 'bg-rose-600 hover:bg-rose-700',
+} as const;
+
 function StampButton({
   intent,
   label,
   tone,
+  small = false,
 }: {
-  intent: 'in' | 'out';
+  intent: 'in' | 'out' | 'emergency';
   label: string;
-  tone: 'in' | 'out';
+  tone: keyof typeof TONE;
+  small?: boolean;
 }) {
   const { pending } = useFormStatus();
   return (
@@ -41,11 +49,9 @@ function StampButton({
       name="intent"
       value={intent}
       disabled={pending}
-      className={`flex-1 rounded-xl px-4 py-6 text-lg font-bold text-white transition-colors disabled:opacity-50 ${
-        tone === 'in'
-          ? 'bg-emerald-600 hover:bg-emerald-700'
-          : 'bg-orange-600 hover:bg-orange-700'
-      }`}
+      className={`flex-1 rounded-xl px-4 font-bold text-white transition-colors disabled:opacity-50 ${
+        small ? 'py-3 text-base' : 'py-6 text-lg'
+      } ${TONE[tone]}`}
     >
       {pending ? '記録中…' : label}
     </button>
@@ -65,7 +71,17 @@ function LeaveSubmit() {
   );
 }
 
-export function ClockPanel({ today }: { today: string }) {
+export function ClockPanel({
+  today,
+  working,
+  showEmergency,
+}: {
+  today: string;
+  /** 退勤していない勤務があるか */
+  working: boolean;
+  /** 一度退勤済みか。緊急出動の選択肢を出すかの判断に使う */
+  showEmergency: boolean;
+}) {
   const [stampState, stampFormAction] = useActionState(stampAction, initialActionState);
   const [leaveState, leaveFormAction] = useActionState(
     recordLeaveAction,
@@ -115,6 +131,20 @@ export function ClockPanel({ today }: { today: string }) {
           <StampButton intent="in" label="出勤" tone="in" />
           <StampButton intent="out" label="退勤" tone="out" />
         </div>
+
+        {/* 一度退勤したあとに再度呼び出された場合の入口。
+            勤務中は押しても新しい勤務にならないので出さない */}
+        {showEmergency && !working ? (
+          <div className="flex">
+            <StampButton intent="emergency" label="緊急出動で出勤" tone="emergency" small />
+          </div>
+        ) : null}
+
+        {working ? (
+          <p className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
+            勤務中です。退勤を押すと今の勤務が終わります。
+          </p>
+        ) : null}
 
         <Notice error={stampState.error} message={stampState.message} />
 

@@ -102,6 +102,21 @@ enum DayType {
   COMPENSATORY_LEAVE
 }
 
+/// 1回の勤務の種別。緊急出動を通常勤務と区別して集計するために持つ
+enum SessionKind {
+  /// 通常の勤務
+  REGULAR
+  /// 緊急出動（同じ日に呼び出されて再度勤務した分）
+  EMERGENCY
+}
+
+/// 勤務日ごとの記録。1社員1日1件（@@unique）。
+///
+/// 出勤・退勤の時刻そのものは AttendanceSession が持つ。
+/// 同じ日に緊急出動で複数回の出退勤が発生しうるため、
+/// 1日を1組の時刻で表せないことが分かったのでこの形にした。
+/// 一方で「1日1行」という旧版の重複行対策は維持したいので、
+/// 日の情報（勤務区分・備考・合計）はこちら側に残している。
 model AttendanceRecord {
   /// 外部連携の差分同期で使うため、単調増加の連番を持たせる
   seq Int    @default(autoincrement())
@@ -115,17 +130,14 @@ model AttendanceRecord {
 
   dayType DayType @default(WORK)
 
-  clockInAt  DateTime?
-  clockOutAt DateTime?
-
-  /// 勤務時間（分）。退勤打刻時に算出。日跨ぎ勤務に対応
+  /// その日の勤務時間の合計（分）。各セッションの合計を書き戻す。
+  /// 集計や外部連携で毎回セッションを畳まずに済ませるための保持値で、
+  /// 更新はサービス層の1箇所に集約してある。
   workMinutes Int?
 
   remarks String?
 
-  /// 打刻時の位置情報 { lat, lng, accuracy }
-  clockInLocation  Json?
-  clockOutLocation Json?
+  sessions AttendanceSession[]
 
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
@@ -137,6 +149,34 @@ model AttendanceRecord {
   @@index([updatedAt])
   @@index([seq])
   @@map("attendance_records")
+}
+
+/// 1回分の出勤〜退勤。同じ日に複数持てる（緊急出動）
+model AttendanceSession {
+  id String @id @default(cuid())
+
+  attendanceRecordId String
+  attendanceRecord   AttendanceRecord @relation(fields: [attendanceRecordId], references: [id], onDelete: Cascade)
+
+  kind SessionKind @default(REGULAR)
+
+  clockInAt  DateTime?
+  clockOutAt DateTime?
+
+  /// この回の勤務時間（分）。退勤打刻時に算出。日跨ぎ勤務に対応
+  workMinutes Int?
+
+  /// 打刻時の位置情報 { lat, lng, accuracy }
+  clockInLocation  Json?
+  clockOutLocation Json?
+
+  note String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([attendanceRecordId])
+  @@map("attendance_sessions")
 }
 
 // ---------------------------------------------------------------------------

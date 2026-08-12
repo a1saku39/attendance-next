@@ -1,6 +1,6 @@
 import { prisma } from '@/server/db';
 import { requireEmployee } from '@/server/auth/session';
-import { getRecordForDate } from '@/server/services/attendance';
+import { getRecordForDate, openSessionOf } from '@/server/services/attendance';
 import { getHolidayMapForMonth } from '@/server/services/holiday';
 import { resolveHoliday } from '@/lib/holiday';
 import { formatJstDate, formatJstTime, formatMinutes, toYearMonth } from '@/lib/time';
@@ -39,6 +39,11 @@ export default async function ClockPage({ searchParams }: PageProps<'/'>) {
   const holiday = resolveHoliday(now, holidays);
   const weekday = WEEKDAYS[new Date(`${today}T00:00:00Z`).getUTCDay()];
 
+  const sessions = record?.sessions ?? [];
+  const working = openSessionOf(record) !== null;
+  // 一度退勤したあとの出勤は緊急出動の可能性が高いので、その選択肢を出す
+  const finishedOnce = sessions.some((s) => s.clockOutAt);
+
   return (
     <>
       <AppHeader
@@ -69,26 +74,46 @@ export default async function ClockPage({ searchParams }: PageProps<'/'>) {
             ) : null}
           </div>
 
-          <dl className="mt-4 grid grid-cols-3 gap-3 text-center">
-            <div className="rounded-lg bg-slate-50 py-3">
-              <dt className="text-xs text-slate-500">出勤</dt>
-              <dd className="mt-0.5 text-lg font-semibold tabular-nums text-slate-900">
-                {record?.clockInAt ? formatJstTime(record.clockInAt) : '—'}
-              </dd>
-            </div>
-            <div className="rounded-lg bg-slate-50 py-3">
-              <dt className="text-xs text-slate-500">退勤</dt>
-              <dd className="mt-0.5 text-lg font-semibold tabular-nums text-slate-900">
-                {record?.clockOutAt ? formatJstTime(record.clockOutAt) : '—'}
-              </dd>
-            </div>
-            <div className="rounded-lg bg-slate-50 py-3">
-              <dt className="text-xs text-slate-500">勤務時間</dt>
-              <dd className="mt-0.5 text-lg font-semibold tabular-nums text-slate-900">
-                {formatMinutes(record?.workMinutes) || '—'}
-              </dd>
-            </div>
-          </dl>
+          {/* 同じ日に緊急出動で複数回勤務することがあるため、1回ずつ並べて出す */}
+          {sessions.length === 0 ? (
+            <p className="mt-4 rounded-lg bg-slate-50 px-3 py-4 text-center text-sm text-slate-500">
+              まだ打刻がありません。
+            </p>
+          ) : (
+            <ul className="mt-4 space-y-2">
+              {sessions.map((s) => (
+                <li
+                  key={s.id}
+                  className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2.5"
+                >
+                  <span className="tabular-nums text-slate-900">
+                    {s.clockInAt ? formatJstTime(s.clockInAt) : '—'}
+                    <span className="mx-1.5 text-slate-400">→</span>
+                    {s.clockOutAt
+                      ? formatJstTime(s.clockOutAt)
+                      : s.clockInAt
+                        ? '勤務中'
+                        : '—'}
+                    {s.kind === 'EMERGENCY' ? (
+                      <span className="ml-2 rounded-full bg-rose-100 px-2 py-0.5 text-xs font-medium text-rose-700">
+                        緊急
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="tabular-nums text-sm text-slate-500">
+                    {formatMinutes(s.workMinutes) || ''}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <p className="mt-3 flex items-baseline justify-between border-t border-slate-100 pt-3">
+            <span className="text-sm text-slate-500">本日の合計</span>
+            <span className="text-lg font-semibold tabular-nums text-slate-900">
+              {formatMinutes(record?.workMinutes) || '—'}
+            </span>
+          </p>
 
           {record && record.dayType !== 'WORK' ? (
             <p className="mt-3 rounded-lg bg-sky-50 px-3 py-2 text-sm text-sky-800">
@@ -101,7 +126,7 @@ export default async function ClockPage({ searchParams }: PageProps<'/'>) {
           ) : null}
         </section>
 
-        <ClockPanel today={today} />
+        <ClockPanel today={today} working={working} showEmergency={finishedOnce} />
       </main>
     </>
   );

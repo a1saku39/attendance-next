@@ -1,8 +1,7 @@
-import type { AttendanceRecord } from '@prisma/client';
 import type { HolidayMap } from '@/lib/holiday';
 import { resolveHoliday } from '@/lib/holiday';
 import { formatJstTime, formatMinutes } from '@/lib/time';
-import type { MonthlySummary } from '@/server/services/attendance';
+import type { MonthlySummary, RecordWithSessions } from '@/server/services/attendance';
 
 const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
 
@@ -21,28 +20,42 @@ export function SummaryCards({ summary }: { summary: MonthlySummary }) {
   ];
 
   return (
-    <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-      {items.map((item) => (
-        <div key={item.label} className="rounded-lg bg-white p-3 text-center ring-1 ring-slate-200">
-          <dt className="text-xs text-slate-500">{item.label}</dt>
-          <dd className="mt-0.5 text-lg font-semibold tabular-nums text-slate-900">
-            {item.value}
-          </dd>
-        </div>
-      ))}
-    </dl>
+    <div className="space-y-2">
+      <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        {items.map((item) => (
+          <div
+            key={item.label}
+            className="rounded-lg bg-white p-3 text-center ring-1 ring-slate-200"
+          >
+            <dt className="text-xs text-slate-500">{item.label}</dt>
+            <dd className="mt-0.5 text-lg font-semibold tabular-nums text-slate-900">
+              {item.value}
+            </dd>
+          </div>
+        ))}
+      </dl>
+
+      {/* 緊急出動は勤務時間に含めたうえで、内訳として別に示す */}
+      {summary.emergencyCount > 0 ? (
+        <p className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-800">
+          うち緊急出動 {summary.emergencyCount} 回 /{' '}
+          {formatMinutes(summary.emergencyMinutes) || '0:00'}
+        </p>
+      ) : null}
+    </div>
   );
 }
 
 /**
- * 月次の打刻一覧。
+ * 月次の打刻一覧（承認者が見る読み取り専用の表）。
+ * 同じ日に複数回勤務した場合は行の中に並べて出す。
  * 未退勤の日は行を強調する。承認前に潰すべき箇所が一目で分かるようにするため。
  */
 export function AttendanceTable({
   records,
   holidays,
 }: {
-  records: ReadonlyArray<AttendanceRecord>;
+  records: ReadonlyArray<RecordWithSessions>;
   holidays: HolidayMap;
 }) {
   if (records.length === 0) {
@@ -60,8 +73,7 @@ export function AttendanceTable({
           <tr className="border-b border-slate-200 text-left text-xs text-slate-500">
             <th scope="col" className="px-3 py-2 font-medium">日付</th>
             <th scope="col" className="px-3 py-2 font-medium">区分</th>
-            <th scope="col" className="px-3 py-2 font-medium">出勤</th>
-            <th scope="col" className="px-3 py-2 font-medium">退勤</th>
+            <th scope="col" className="px-3 py-2 font-medium">出勤 → 退勤</th>
             <th scope="col" className="px-3 py-2 font-medium">勤務時間</th>
             <th scope="col" className="px-3 py-2 font-medium">備考</th>
           </tr>
@@ -71,7 +83,7 @@ export function AttendanceTable({
             const day = r.workDate.getUTCDate();
             const weekday = WEEKDAYS[r.workDate.getUTCDay()];
             const holiday = resolveHoliday(r.workDate, holidays);
-            const incomplete = Boolean(r.clockInAt && !r.clockOutAt);
+            const incomplete = r.sessions.some((s) => s.clockInAt && !s.clockOutAt);
 
             return (
               <tr
@@ -80,25 +92,42 @@ export function AttendanceTable({
                   incomplete ? 'bg-amber-50' : ''
                 }`}
               >
-                <td className="whitespace-nowrap px-3 py-2 tabular-nums">
+                <td className="whitespace-nowrap px-3 py-2 align-top tabular-nums">
                   {day}日
                   <span className={holiday ? 'ml-1 text-rose-600' : 'ml-1 text-slate-400'}>
                     ({weekday})
                   </span>
                 </td>
-                <td className="whitespace-nowrap px-3 py-2 text-slate-600">
+                <td className="whitespace-nowrap px-3 py-2 align-top text-slate-600">
                   {DAY_TYPE_LABEL[r.dayType]}
                 </td>
-                <td className="whitespace-nowrap px-3 py-2 tabular-nums">
-                  {r.clockInAt ? formatJstTime(r.clockInAt) : '—'}
+                <td className="whitespace-nowrap px-3 py-2 align-top tabular-nums">
+                  {r.sessions.length === 0 ? (
+                    '—'
+                  ) : (
+                    <ul className="space-y-0.5">
+                      {r.sessions.map((s) => (
+                        <li key={s.id}>
+                          {s.clockInAt ? formatJstTime(s.clockInAt) : '—'} →{' '}
+                          {s.clockOutAt
+                            ? formatJstTime(s.clockOutAt)
+                            : s.clockInAt
+                              ? '未退勤'
+                              : '—'}
+                          {s.kind === 'EMERGENCY' ? (
+                            <span className="ml-2 rounded-full bg-rose-100 px-2 py-0.5 text-xs font-medium text-rose-700">
+                              緊急
+                            </span>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </td>
-                <td className="whitespace-nowrap px-3 py-2 tabular-nums">
-                  {r.clockOutAt ? formatJstTime(r.clockOutAt) : incomplete ? '未退勤' : '—'}
-                </td>
-                <td className="whitespace-nowrap px-3 py-2 tabular-nums">
+                <td className="whitespace-nowrap px-3 py-2 align-top tabular-nums">
                   {formatMinutes(r.workMinutes) || '—'}
                 </td>
-                <td className="px-3 py-2 text-slate-600">{r.remarks ?? ''}</td>
+                <td className="px-3 py-2 align-top text-slate-600">{r.remarks ?? ''}</td>
               </tr>
             );
           })}
