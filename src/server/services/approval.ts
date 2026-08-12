@@ -202,3 +202,45 @@ export async function getStatusesForEmployees(
 
   return map;
 }
+
+/**
+ * 本人による担当者印の取り消し。
+ *
+ * 本人が自分の打刻を修正できる運用にしたため、
+ * 「印を押したあとで打刻の誤りに気づく」ことが起きる。
+ * その場合に自分で印を外して直せるようにする。
+ *
+ * 上長承認が済んでいる月は外せない。承認の前提が崩れるため、
+ * 先に上長へ承認の取り消しを依頼してもらう。
+ */
+export async function revokeSelfConfirm(params: {
+  employeeId: string;
+  yearMonth: string;
+  actorId: string;
+}): Promise<MonthlyApproval | null> {
+  if (params.actorId !== params.employeeId) {
+    throw new ApprovalError('本人以外は担当者印を外せません。');
+  }
+
+  const existing = await prisma.monthlyApproval.findUnique({
+    where: {
+      employeeId_yearMonth: {
+        employeeId: params.employeeId,
+        yearMonth: params.yearMonth,
+      },
+    },
+  });
+
+  if (!existing?.selfConfirmedAt) return null;
+
+  if (existing.approvedAt) {
+    throw new ApprovalError(
+      '上長の承認が済んでいるため変更できません。承認者に取り消しを依頼してください。'
+    );
+  }
+
+  return prisma.monthlyApproval.update({
+    where: { id: existing.id },
+    data: { selfConfirmedById: null, selfConfirmedAt: null },
+  });
+}

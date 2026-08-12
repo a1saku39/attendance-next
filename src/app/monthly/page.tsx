@@ -3,13 +3,22 @@ import { requireEmployee } from '@/server/auth/session';
 import { getMonthlyRecords, summarize } from '@/server/services/attendance';
 import { getHolidayMapForMonth } from '@/server/services/holiday';
 import { getStatus } from '@/server/services/approval';
-import { toYearMonth } from '@/lib/time';
+import { resolveHoliday } from '@/lib/holiday';
+import {
+  formatJstTime,
+  formatMinutes,
+  toYearMonth,
+  yearMonthRange,
+} from '@/lib/time';
 import { AppHeader } from '@/components/AppHeader';
 import { MonthPicker } from '@/components/MonthPicker';
-import { AttendanceTable, SummaryCards } from '@/components/AttendanceTable';
+import { SummaryCards } from '@/components/AttendanceTable';
 import { SelfConfirmForm } from './SelfConfirmForm';
+import { MonthlyRecordList, type DisplayRow } from './MonthlyRecordList';
 
 const YEAR_MONTH = /^\d{4}-\d{2}$/;
+const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const STATE_LABEL = {
   UNCONFIRMED: { text: '未確認', className: 'bg-slate-100 text-slate-700' },
@@ -33,6 +42,28 @@ export default async function MonthlyPage({ searchParams }: PageProps<'/monthly'
 
   const summary = summarize(records);
   const badge = STATE_LABEL[status.state];
+
+  // 承認済みの月は本人が書き換えられないようにする（承認の前提が崩れるため）
+  const locked = status.state === 'APPROVED';
+
+  const { start, end } = yearMonthRange(yearMonth);
+  const monthRange = {
+    min: start.toISOString().slice(0, 10),
+    max: new Date(end.getTime() - DAY_MS).toISOString().slice(0, 10),
+  };
+
+  const rows: DisplayRow[] = records.map((r) => ({
+    date: r.workDate.toISOString().slice(0, 10),
+    label: `${r.workDate.getUTCDate()}日`,
+    weekday: WEEKDAYS[r.workDate.getUTCDay()],
+    isHoliday: resolveHoliday(r.workDate, holidays) !== null,
+    dayType: r.dayType,
+    clockIn: r.clockInAt ? formatJstTime(r.clockInAt) : '',
+    clockOut: r.clockOutAt ? formatJstTime(r.clockOutAt) : '',
+    workMinutes: formatMinutes(r.workMinutes),
+    remarks: r.remarks ?? '',
+    incomplete: Boolean(r.clockInAt && !r.clockOutAt),
+  }));
 
   return (
     <>
@@ -99,8 +130,21 @@ export default async function MonthlyPage({ searchParams }: PageProps<'/monthly'
         </section>
 
         <section>
-          <h2 className="mb-2 text-base font-bold text-slate-900">打刻一覧</h2>
-          <AttendanceTable records={records} holidays={holidays} />
+          <div className="mb-2 flex items-baseline justify-between">
+            <h2 className="text-base font-bold text-slate-900">打刻一覧</h2>
+            {!locked ? (
+              <p className="text-xs text-slate-500">打ち忘れや誤りはご自身で直せます</p>
+            ) : null}
+          </div>
+
+          {locked ? (
+            <p className="mb-2 rounded-lg bg-slate-100 px-3 py-2 text-sm text-slate-600">
+              上長の承認が済んでいるため、この月は編集できません。
+              修正が必要な場合は承認者に取り消しを依頼してください。
+            </p>
+          ) : null}
+
+          <MonthlyRecordList rows={rows} monthRange={monthRange} locked={locked} />
         </section>
       </main>
     </>

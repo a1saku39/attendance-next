@@ -288,3 +288,28 @@ export async function updateRecord(params: {
     },
   });
 }
+
+/**
+ * 打刻記録の削除（論理削除）。
+ * 誤って登録した日を消すために使う。
+ *
+ * 物理削除しないのは、外部連携先が「消えたこと」を検知できるようにするため
+ * （設計方針の deletedAt 採用理由と同じ）。
+ */
+export async function deleteRecord(params: {
+  employeeId: string;
+  date: Date;
+}): Promise<AttendanceRecord | null> {
+  const workDate = toJstDateOnly(params.date);
+
+  const existing = await prisma.attendanceRecord.findUnique({
+    where: { employeeId_workDate: { employeeId: params.employeeId, workDate } },
+  });
+
+  if (!existing || existing.deletedAt) return null;
+
+  return prisma.attendanceRecord.update({
+    where: { id: existing.id },
+    data: { deletedAt: new Date() },
+  });
+}

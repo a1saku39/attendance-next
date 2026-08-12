@@ -8,7 +8,15 @@
  */
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
-import { clockIn, clockOut, recordLeave } from '../services/attendance';
+import {
+  clockIn,
+  clockOut,
+  deleteRecord,
+  recordLeave,
+  updateRecord,
+} from '../services/attendance';
+import { getStatus, revokeSelfConfirm } from '../services/approval';
+import { record as auditRecord } from '../services/audit';
 import { getCurrentEmployee } from '../auth/session';
 import type { ActionState } from './state';
 import { parseJstDate, parseJstLocalDateTime } from '@/lib/time';
@@ -165,4 +173,176 @@ export async function recordLeaveAction(
     })
   );
   return result.error ? result : { error: null, message: `${label}を登録しました。` };
+}
+
+// ---------------------------------------------------------------------------
+// 本人による打刻の修正・追加・削除
+//
+// 打ち忘れや誤打刻を各自で直せるようにする。
+// 承認との整合を保つため、状態によって可否が変わる:
+//   未確認       … 自由に編集できる
+//   本人確認済み … 編集できるが、担当者印は自動で外す（内容が変わったため）
+//   承認済み     … 編集できない（上長に承認の取り消しを依頼する）
+// ---------------------------------------------------------------------------
+
+const editSchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日付を指定してください。'),
+  dayType: z.enum(['WORK', 'PAID_LEAVE', 'COMPENSATORY_LEAVE']),
+  /** "HH:mm"。空欄は「打刻なし」の意味 */
+  clockIn: z.string().regex(/^(\d{2}:\d{2})?$/, '出勤時刻の形式が不正です。').optional(),
+  clockOut: z.string().regex(/^(\d{2}:\d{2})?$/, '退勤時刻の形式が不正です。').optional(),
+  remarks: z.string().trim().max(500, '備考は500文字以内で入力してください。').optional(),
+});
+
+/**
+ * 編集してよい状態か確かめる。
+ * 承認済みなら理由を返し、本人確認済みなら「印を外す必要がある」ことを伝える。
+ */
+async function checkEditable(employeeId: string, yearMonth: string) {
+  const status = await getStatus(employeeId, yearMonth);
+  if (status.state === 'APPROVED') {
+    return {
+      ok: false as const,
+      error:
+        'この月は上長の承認が済んでいるため変更できません。承認者に取り消しを依頼してください。',
+    };
+  }
+  return { ok: true as const, wasSelfConfirmed: status.state === 'SELF_CONFIRMED' };
+}
+
+export async function updateOwnRecordAction(
+  _prev: ActionState,
+  formData: FormData
+): Promise<ActionState> {
+  const parsed = editSchema.safeParse({
+    date: formData.get('date'),
+    dayType: formData.get('dayType'),
+    clockIn: formData.get('clockIn') ?? '',
+    clockOut: formData.get('clockOut') ?? '',
+    remarks: formData.get('remarks') ?? undefined,
+  });
+  if (!parsed.success) {
+    return { error: parsed.error.issues[0]?.message ?? '入力を確認してください。', message: null };
+  }
+
+  const employee = await getCurrentEmployee();
+  if (!employee) {
+    return { error: 'ログインの有効期限が切れました。再度ログインしてください。', message: null };
+  }
+
+  const { date, dayType, clockIn, clockOut, remarks } = parsed.data;
+  const yearMonth = date.slice(0, 7);
+
+  const editable = await checkEditable(employee.id, yearMonth);
+  if (!editable.ok) return { error: editable.error, message: null };
+
+  const workDate = parseJstDate(date);
+  if (!workDate) return { error: '日付を正しく指定してください。', message: null };
+
+  // 休暇の日に勤務時刻が残っていると集計がおかしくなるので落とす
+  const isLeave = dayType !== 'WORK';
+  const clockInAt = isLeave ? null : (parseJstLocalDateTime(clockIn ? `${date}T${clockIn}` : '') ?? null);
+  const clockOutAt = isLeave ? null : (parseJstLocalDateTime(clockOut ? `${date}T${clockOut}` : '') ?? null);
+
+  if (!isLeave && !clockInAt && clockOutAt) {
+    return { error: '退勤だけを記録する場合も出勤時刻を入れてください。', message: null };
+  }
+
+  try {
+    const saved = await updateRecord({
+      employeeId: employee.id,
+      date: workDate,
+      dayType,
+      clockInAt,
+      clockOutAt,
+      remarks: remarks || null,
+    });
+
+    // 内容が変わった以上、押してあった担当者印は外す
+    if (editable.wasSelfConfirmed) {
+      await revokeSelfConfirm({
+        employeeId: employee.id,
+        yearMonth,
+        actorId: employee.id,
+      });
+    }
+
+    await auditRecord({
+      actorEmployeeId: employee.id,
+      action: 'attendance.update',
+      targetType: 'AttendanceRecord',
+      targetId: saved.id,
+      payload: { date, dayType, clockIn: clockIn || null, clockOut: clockOut || null },
+    });
+
+    revalidatePath('/monthly');
+    revalidatePath('/');
+
+    return {
+      error: null,
+      message: editable.wasSelfConfirmed
+        ? '打刻を修正しました。内容が変わったため担当者印を外しました。押し直してください。'
+        : '打刻を修正しました。',
+    };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : '修正に失敗しました。', message: null };
+  }
+}
+
+export async function deleteOwnRecordAction(
+  _prev: ActionState,
+  formData: FormData
+): Promise<ActionState> {
+  const raw = formData.get('date');
+  const date = typeof raw === 'string' ? raw : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return { error: '日付を正しく指定してください。', message: null };
+  }
+
+  const employee = await getCurrentEmployee();
+  if (!employee) {
+    return { error: 'ログインの有効期限が切れました。再度ログインしてください。', message: null };
+  }
+
+  const yearMonth = date.slice(0, 7);
+  const editable = await checkEditable(employee.id, yearMonth);
+  if (!editable.ok) return { error: editable.error, message: null };
+
+  const workDate = parseJstDate(date);
+  if (!workDate) return { error: '日付を正しく指定してください。', message: null };
+
+  try {
+    const deleted = await deleteRecord({ employeeId: employee.id, date: workDate });
+    if (!deleted) {
+      return { error: 'この日の記録は見つかりませんでした。', message: null };
+    }
+
+    if (editable.wasSelfConfirmed) {
+      await revokeSelfConfirm({
+        employeeId: employee.id,
+        yearMonth,
+        actorId: employee.id,
+      });
+    }
+
+    await auditRecord({
+      actorEmployeeId: employee.id,
+      action: 'attendance.delete',
+      targetType: 'AttendanceRecord',
+      targetId: deleted.id,
+      payload: { date },
+    });
+
+    revalidatePath('/monthly');
+    revalidatePath('/');
+
+    return {
+      error: null,
+      message: editable.wasSelfConfirmed
+        ? '記録を削除しました。内容が変わったため担当者印を外しました。押し直してください。'
+        : '記録を削除しました。',
+    };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : '削除に失敗しました。', message: null };
+  }
 }
