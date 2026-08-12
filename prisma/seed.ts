@@ -10,7 +10,12 @@
  */
 import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
-import { PrismaPg } from '@prisma/adapter-pg';
+import { PrismaNeon } from '@prisma/adapter-neon';
+import { neonConfig } from '@neondatabase/serverless';
+import ws from 'ws';
+
+// 接続方式の理由は src/server/db.ts のコメントを参照（5432番ポートが塞がれているため）
+neonConfig.webSocketConstructor = ws;
 
 const connectionString = process.env.DATABASE_URL;
 if (!connectionString) {
@@ -18,7 +23,7 @@ if (!connectionString) {
 }
 
 const prisma = new PrismaClient({
-  adapter: new PrismaPg({ connectionString }),
+  adapter: new PrismaNeon({ connectionString }),
 });
 
 /** 全国拠点。北から順に並べている（sortOrder は画面の表示順） */
