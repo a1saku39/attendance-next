@@ -11,6 +11,7 @@ import { z } from 'zod';
 import {
   clockIn,
   clockOut,
+  closeSession,
   deleteRecord,
   recordLeave,
   updateRecord,
@@ -22,15 +23,6 @@ import type { ActionState } from './state';
 import type { SessionInput } from '../services/attendance';
 import { parseJstDate, parseJstLocalDateTime } from '@/lib/time';
 
-/** 位置情報。取得できない端末・拒否された場合は空で送られてくる */
-const locationSchema = z
-  .object({
-    lat: z.coerce.number(),
-    lng: z.coerce.number(),
-    accuracy: z.coerce.number().optional(),
-  })
-  .nullable();
-
 const formSchema = z.object({
   remarks: z
     .string()
@@ -40,20 +32,6 @@ const formSchema = z.object({
   /** 手動指定の日時（datetime-local の値）。空なら現在時刻 */
   at: z.string().trim().optional(),
 });
-
-function parseLocation(formData: FormData) {
-  const lat = formData.get('lat');
-  const lng = formData.get('lng');
-  if (typeof lat !== 'string' || typeof lng !== 'string' || !lat || !lng) {
-    return null;
-  }
-  const parsed = locationSchema.safeParse({
-    lat,
-    lng,
-    accuracy: formData.get('accuracy') || undefined,
-  });
-  return parsed.success ? parsed.data : null;
-}
 
 async function withEmployee<T>(
   fn: (employeeId: string) => Promise<T>
@@ -87,8 +65,6 @@ export async function clockInAction(
     return { error: parsed.error.issues[0]?.message ?? '入力を確認してください。', message: null };
   }
 
-  const location = parseLocation(formData);
-
   // 押されたボタンで通常の出勤か緊急出動かが決まる
   const emergency = formData.get('intent') === 'emergency';
 
@@ -97,7 +73,6 @@ export async function clockInAction(
       employeeId,
       at: parseJstLocalDateTime(parsed.data.at),
       remarks: parsed.data.remarks || null,
-      location,
       kind: emergency ? 'EMERGENCY' : 'REGULAR',
     })
   );
@@ -118,14 +93,11 @@ export async function clockOutAction(
     return { error: parsed.error.issues[0]?.message ?? '入力を確認してください。', message: null };
   }
 
-  const location = parseLocation(formData);
-
   const result = await withEmployee((employeeId) =>
     clockOut({
       employeeId,
       at: parseJstLocalDateTime(parsed.data.at),
       remarks: parsed.data.remarks || null,
-      location,
     })
   );
   return result.error ? result : { error: null, message: '退勤を記録しました。' };
@@ -381,5 +353,72 @@ export async function deleteOwnRecordAction(
     };
   } catch (e) {
     return { error: e instanceof Error ? e.message : '削除に失敗しました。', message: null };
+  }
+}
+
+/**
+ * 退勤の押し忘れを、その場で直す。
+ *
+ * 通常の退勤打刻は当日・前日しか遡らないため、それより古い勤務は
+ * 押し忘れたまま永久に残ってしまう。打刻画面から直接閉じられるようにする。
+ */
+export async function closeForgottenSessionAction(
+  _prev: ActionState,
+  formData: FormData
+): Promise<ActionState> {
+  const sessionId = String(formData.get('sessionId') ?? '');
+  const at = String(formData.get('at') ?? '');
+
+  if (!sessionId) {
+    return { error: '対象の勤務を特定できませんでした。', message: null };
+  }
+
+  const clockOutAt = parseJstLocalDateTime(at);
+  if (!clockOutAt) {
+    return { error: '退勤の日時を入力してください。', message: null };
+  }
+
+  const employee = await getCurrentEmployee();
+  if (!employee) {
+    return { error: 'ログインの有効期限が切れました。再度ログインしてください。', message: null };
+  }
+
+  const yearMonth = at.slice(0, 7);
+  const editable = await checkEditable(employee.id, yearMonth);
+  if (!editable.ok) return { error: editable.error, message: null };
+
+  try {
+    const saved = await closeSession({
+      sessionId,
+      employeeId: employee.id,
+      clockOutAt,
+    });
+
+    if (!saved) {
+      return { error: '対象の勤務が見つかりませんでした。', message: null };
+    }
+
+    if (editable.wasSelfConfirmed) {
+      await revokeSelfConfirm({
+        employeeId: employee.id,
+        yearMonth,
+        actorId: employee.id,
+      });
+    }
+
+    await auditRecord({
+      actorEmployeeId: employee.id,
+      action: 'attendance.update',
+      targetType: 'AttendanceSession',
+      targetId: sessionId,
+      payload: { closedAt: at, reason: 'forgotten' },
+    });
+
+    revalidatePath('/');
+    revalidatePath('/monthly');
+
+    return { error: null, message: '退勤を記録しました。' };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : '処理に失敗しました。', message: null };
   }
 }

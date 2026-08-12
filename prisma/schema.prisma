@@ -166,9 +166,9 @@ model AttendanceSession {
   /// この回の勤務時間（分）。退勤打刻時に算出。日跨ぎ勤務に対応
   workMinutes Int?
 
-  /// 打刻時の位置情報 { lat, lng, accuracy }
-  clockInLocation  Json?
-  clockOutLocation Json?
+  // 打刻時の位置情報は持たない。
+  // 旧GAS版は記録していたが、プライバシー上の懸念から機能ごと見送った（2026-08-12 決定）。
+  // 列を残しておくと誤って再導入されるため、スキーマからも削除している。
 
   note String?
 

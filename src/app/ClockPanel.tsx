@@ -5,8 +5,6 @@ import { useFormStatus } from 'react-dom';
 import { recordLeaveAction, stampAction } from '@/server/actions/attendance';
 import { initialActionState } from '@/server/actions/state';
 
-type Geo = { lat: number; lng: number; accuracy?: number };
-
 function Notice({ error, message }: { error: string | null; message: string | null }) {
   if (error) {
     return (
@@ -49,7 +47,7 @@ function StampButton({
       name="intent"
       value={intent}
       disabled={pending}
-      className={`flex-1 rounded-xl px-4 font-bold text-white transition-colors disabled:opacity-50 ${
+      className={`w-full rounded-xl px-4 font-bold text-white transition-colors disabled:opacity-50 ${
         small ? 'py-3 text-base' : 'py-6 text-lg'
       } ${TONE[tone]}`}
     >
@@ -88,56 +86,20 @@ export function ClockPanel({
     initialActionState
   );
 
-  const [geo, setGeo] = useState<Geo | null>(null);
-  const [geoStatus, setGeoStatus] = useState<'idle' | 'loading' | 'error'>('idle');
   const [showDetails, setShowDetails] = useState(false);
   const [showLeave, setShowLeave] = useState(false);
-
-  // 位置情報は明示的に押されたときだけ取得する（開いた瞬間に許可を求めない）
-  function captureLocation() {
-    if (!('geolocation' in navigator)) {
-      setGeoStatus('error');
-      return;
-    }
-    setGeoStatus('loading');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setGeo({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: pos.coords.accuracy,
-        });
-        setGeoStatus('idle');
-      },
-      () => setGeoStatus('error'),
-      { enableHighAccuracy: false, timeout: 10000 }
-    );
-  }
 
   return (
     <div className="space-y-6">
       <form action={stampFormAction} className="space-y-3">
-        {geo ? (
-          <>
-            <input type="hidden" name="lat" value={geo.lat} />
-            <input type="hidden" name="lng" value={geo.lng} />
-            {geo.accuracy != null ? (
-              <input type="hidden" name="accuracy" value={geo.accuracy} />
-            ) : null}
-          </>
-        ) : null}
-
-        <div className="flex gap-3">
-          <StampButton intent="in" label="出勤" tone="in" />
-          <StampButton intent="out" label="退勤" tone="out" />
-        </div>
+        {/* 片手で押すことが多いので縦に並べる */}
+        <StampButton intent="in" label="出勤" tone="in" />
+        <StampButton intent="out" label="退勤" tone="out" />
 
         {/* 一度退勤したあとに再度呼び出された場合の入口。
             勤務中は押しても新しい勤務にならないので出さない */}
         {showEmergency && !working ? (
-          <div className="flex">
-            <StampButton intent="emergency" label="緊急出動で出勤" tone="emergency" small />
-          </div>
+          <StampButton intent="emergency" label="緊急出動で出勤" tone="emergency" small />
         ) : null}
 
         {working ? (
@@ -153,7 +115,7 @@ export function ClockPanel({
           onClick={() => setShowDetails((v) => !v)}
           className="text-sm text-slate-500 underline underline-offset-2"
         >
-          {showDetails ? '詳細を閉じる' : '備考・時刻・位置情報を指定する'}
+          {showDetails ? '詳細を閉じる' : '備考・時刻を指定する'}
         </button>
 
         {showDetails ? (
@@ -182,23 +144,6 @@ export function ClockPanel({
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 outline-none focus:border-slate-900"
               />
             </div>
-
-            <div>
-              <button
-                type="button"
-                onClick={captureLocation}
-                className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-700 transition-colors hover:bg-slate-100"
-              >
-                {geoStatus === 'loading' ? '取得中…' : '現在地を添付'}
-              </button>
-              <p className="mt-1 text-xs text-slate-500">
-                {geo
-                  ? `位置情報を添付します（誤差 約${Math.round(geo.accuracy ?? 0)}m）`
-                  : geoStatus === 'error'
-                    ? '位置情報を取得できませんでした。位置情報なしで打刻できます。'
-                    : '任意です。添付しなくても打刻できます。'}
-              </p>
-            </div>
           </div>
         ) : null}
       </form>
@@ -213,7 +158,10 @@ export function ClockPanel({
         </button>
 
         {showLeave ? (
-          <form action={leaveFormAction} className="mt-3 space-y-3 rounded-lg border border-slate-200 bg-white p-4">
+          <form
+            action={leaveFormAction}
+            className="mt-3 space-y-3 rounded-lg border border-slate-200 bg-white p-4"
+          >
             <div>
               <label htmlFor="leaveDate" className="block text-sm font-medium text-slate-700">
                 対象日
@@ -243,7 +191,10 @@ export function ClockPanel({
             </div>
 
             <div>
-              <label htmlFor="leaveRemarks" className="block text-sm font-medium text-slate-700">
+              <label
+                htmlFor="leaveRemarks"
+                className="block text-sm font-medium text-slate-700"
+              >
                 備考
               </label>
               <input

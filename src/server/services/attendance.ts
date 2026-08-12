@@ -27,14 +27,12 @@ import {
   type SessionKind,
 } from '@prisma/client';
 import { prisma } from '../db';
-import { calcWorkMinutes, toJstDateOnly, yearMonthRange } from '@/lib/time';
-
-/** 打刻時に記録する位置情報 */
-export type GeoLocation = {
-  lat: number;
-  lng: number;
-  accuracy?: number;
-};
+import {
+  calcWorkMinutes,
+  MAX_WORK_MINUTES,
+  toJstDateOnly,
+  yearMonthRange,
+} from '@/lib/time';
 
 export type RecordWithSessions = AttendanceRecord & { sessions: AttendanceSession[] };
 
@@ -43,7 +41,6 @@ export type ClockInput = {
   /** 打刻時刻。未指定なら現在時刻 */
   at?: Date;
   remarks?: string | null;
-  location?: GeoLocation | null;
   /** 緊急出動として記録する場合に EMERGENCY を指定する */
   kind?: SessionKind;
 };
@@ -54,10 +51,6 @@ const sessionOrder = { orderBy: { clockInAt: 'asc' } } as const;
 
 function previousDay(date: Date): Date {
   return new Date(date.getTime() - DAY_MS);
-}
-
-function toJson(location: GeoLocation | null | undefined) {
-  return location ? (location as unknown as Prisma.InputJsonValue) : Prisma.DbNull;
 }
 
 /**
@@ -143,7 +136,6 @@ export async function clockIn(input: ClockInput): Promise<RecordWithSessions> {
         attendanceRecordId: record.id,
         kind: input.kind ?? 'REGULAR',
         clockInAt: at,
-        clockInLocation: toJson(input.location),
       },
     });
 
@@ -179,7 +171,6 @@ export async function clockOut(input: ClockInput): Promise<RecordWithSessions> {
         where: { id: open.id },
         data: {
           clockOutAt: at,
-          clockOutLocation: toJson(input.location),
           workMinutes: calcWorkMinutes(open.clockInAt, at),
         },
       });
@@ -202,7 +193,6 @@ export async function clockOut(input: ClockInput): Promise<RecordWithSessions> {
         attendanceRecordId: record.id,
         kind: input.kind ?? 'REGULAR',
         clockOutAt: at,
-        clockOutLocation: toJson(input.location),
       },
     });
 
@@ -429,5 +419,72 @@ export async function deleteRecord(params: {
   return prisma.attendanceRecord.update({
     where: { id: existing.id },
     data: { deletedAt: new Date() },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 退勤の押し忘れ
+// ---------------------------------------------------------------------------
+
+export type ForgottenSession = AttendanceSession & {
+  attendanceRecord: Pick<AttendanceRecord, 'id' | 'workDate' | 'employeeId'>;
+};
+
+/**
+ * 退勤を押し忘れたまま残っている勤務を探す。
+ *
+ * 「勤務中のまま日付が変わった」だけでは判定できない。夜勤は前日から続くのが普通で、
+ * それを押し忘れ扱いすると毎回誤検知になる。
+ * 勤務として成立しうる上限（MAX_WORK_MINUTES）を超えて開いたままのものだけを拾う。
+ * この上限を超えた記録は calcWorkMinutes が勤務時間を出せないため、
+ * どのみち直さないと集計に入らない。
+ */
+export async function findForgottenSession(
+  employeeId: string,
+  now: Date = new Date()
+): Promise<ForgottenSession | null> {
+  const limit = new Date(now.getTime() - MAX_WORK_MINUTES * 60 * 1000);
+
+  return prisma.attendanceSession.findFirst({
+    where: {
+      clockInAt: { not: null, lt: limit },
+      clockOutAt: null,
+      attendanceRecord: { employeeId, deletedAt: null },
+    },
+    orderBy: { clockInAt: 'asc' },
+    include: {
+      attendanceRecord: { select: { id: true, workDate: true, employeeId: true } },
+    },
+  });
+}
+
+/**
+ * 押し忘れた勤務に退勤時刻を入れて閉じる。
+ * 他人の記録を閉じられないよう、社員IDを条件に含めて取得する。
+ */
+export async function closeSession(params: {
+  sessionId: string;
+  employeeId: string;
+  clockOutAt: Date;
+}): Promise<RecordWithSessions | null> {
+  return prisma.$transaction(async (tx) => {
+    const session = await tx.attendanceSession.findFirst({
+      where: {
+        id: params.sessionId,
+        attendanceRecord: { employeeId: params.employeeId },
+      },
+    });
+
+    if (!session) return null;
+
+    await tx.attendanceSession.update({
+      where: { id: session.id },
+      data: {
+        clockOutAt: params.clockOutAt,
+        workMinutes: calcWorkMinutes(session.clockInAt, params.clockOutAt),
+      },
+    });
+
+    return recalcDayTotal(tx, session.attendanceRecordId);
   });
 }

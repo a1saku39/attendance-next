@@ -1,11 +1,16 @@
 import { prisma } from '@/server/db';
 import { requireEmployee } from '@/server/auth/session';
-import { getRecordForDate, openSessionOf } from '@/server/services/attendance';
+import {
+  findForgottenSession,
+  getRecordForDate,
+  openSessionOf,
+} from '@/server/services/attendance';
 import { getHolidayMapForMonth } from '@/server/services/holiday';
 import { resolveHoliday } from '@/lib/holiday';
 import { formatJstDate, formatJstTime, formatMinutes, toYearMonth } from '@/lib/time';
 import { AppHeader } from '@/components/AppHeader';
 import { ClockPanel } from './ClockPanel';
+import { ForgottenClockOut } from './ForgottenClockOut';
 
 const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
 
@@ -29,10 +34,11 @@ export default async function ClockPage({ searchParams }: PageProps<'/'>) {
   const params = await searchParams;
   const forbidden = params.error === 'forbidden';
 
-  const [record, holidays, subordinateCount] = await Promise.all([
+  const [record, holidays, subordinateCount, forgotten] = await Promise.all([
     getRecordForDate(employee.id, now),
     getHolidayMapForMonth(toYearMonth(now)),
     prisma.employee.count({ where: { approverId: employee.id, isActive: true } }),
+    findForgottenSession(employee.id, now),
   ]);
 
   const today = formatJstDate(now);
@@ -43,6 +49,14 @@ export default async function ClockPage({ searchParams }: PageProps<'/'>) {
   const working = openSessionOf(record) !== null;
   // 一度退勤したあとの出勤は緊急出動の可能性が高いので、その選択肢を出す
   const finishedOnce = sessions.some((s) => s.clockOutAt);
+
+  // 退勤の押し忘れ。初期値は現在時刻ではなく勤務が始まった日の終わり寄りにせず、
+  // 本人に実際の時刻を入れてもらう前提で「今」を置く
+  const forgottenLabel = forgotten?.clockInAt
+    ? `${formatJstDate(forgotten.clockInAt).replace(/-/g, '/')}（${
+        WEEKDAYS[forgotten.attendanceRecord.workDate.getUTCDay()]
+      }）${formatJstTime(forgotten.clockInAt)}`
+    : '';
 
   return (
     <>
@@ -60,6 +74,14 @@ export default async function ClockPage({ searchParams }: PageProps<'/'>) {
           >
             そのページを開く権限がありません。管理者にお問い合わせください。
           </p>
+        ) : null}
+
+        {forgotten ? (
+          <ForgottenClockOut
+            sessionId={forgotten.id}
+            startedLabel={forgottenLabel}
+            defaultAt={`${today}T${formatJstTime(now)}`}
+          />
         ) : null}
 
         <section className="mb-6 rounded-xl border border-slate-200 bg-white p-5">
