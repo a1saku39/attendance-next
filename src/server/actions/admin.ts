@@ -9,8 +9,15 @@
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 import { getCurrentEmployee } from '../auth/session';
-import { updateEmployee } from '../services/employee';
+import { createEmployee, updateEmployee } from '../services/employee';
+import {
+  createDepartment,
+  createOffice,
+  updateDepartment,
+  updateOffice,
+} from '../services/organization';
 import { deleteHoliday, upsertHoliday } from '../services/holiday';
+import { record as auditRecord } from '../services/audit';
 import { parseJstDate } from '@/lib/time';
 import type { ActionState } from './state';
 
@@ -148,6 +155,182 @@ export async function updateEmployeeAction(
     });
     revalidatePath('/admin/employees');
     return { error: null, message: '社員情報を更新しました。' };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : '更新に失敗しました。', message: null };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 社員の新規登録
+// ---------------------------------------------------------------------------
+
+const createEmployeeSchema = z.object({
+  code: z
+    .string()
+    .trim()
+    .min(1, '社員コードを入力してください。')
+    .max(32, '社員コードが長すぎます。')
+    .regex(/^[0-9A-Za-z_-]+$/, '社員コードは英数字・ハイフン・アンダースコアで入力してください。'),
+  name: z.string().trim().min(1, '氏名を入力してください。'),
+  email: z
+    .string()
+    .trim()
+    .transform((v) => (v === '' ? null : v))
+    .nullable()
+    .refine((v) => v === null || /^[^@\s]+@[^@\s]+$/.test(v), {
+      message: 'メールアドレスの形式が正しくありません。',
+    }),
+  stampName: z.string().trim().max(50).optional(),
+  officeId: nullableId,
+  departmentId: nullableId,
+  approverId: nullableId,
+  isAdmin: z.boolean(),
+});
+
+export async function createEmployeeAction(
+  _prev: ActionState,
+  formData: FormData
+): Promise<ActionState> {
+  const actor = await requireAdminActor();
+  if (!actor.ok) return actor.state;
+
+  const parsed = createEmployeeSchema.safeParse({
+    code: formData.get('code'),
+    name: formData.get('name'),
+    email: formData.get('email') ?? '',
+    stampName: formData.get('stampName') ?? undefined,
+    officeId: formData.get('officeId') ?? '',
+    departmentId: formData.get('departmentId') ?? '',
+    approverId: formData.get('approverId') ?? '',
+    isAdmin: formData.get('isAdmin') === 'on',
+  });
+  if (!parsed.success) {
+    return { error: parsed.error.issues[0]?.message ?? '入力を確認してください。', message: null };
+  }
+
+  try {
+    const created = await createEmployee({
+      code: parsed.data.code,
+      name: parsed.data.name,
+      email: parsed.data.email,
+      stampName: parsed.data.stampName || null,
+      officeId: parsed.data.officeId,
+      departmentId: parsed.data.departmentId,
+      approverId: parsed.data.approverId,
+      isAdmin: parsed.data.isAdmin,
+    });
+
+    await auditRecord({
+      actorEmployeeId: actor.id,
+      action: 'employee.create',
+      targetType: 'Employee',
+      targetId: created.id,
+      payload: { code: created.code, name: created.name },
+    });
+
+    revalidatePath('/admin/employees');
+    return {
+      error: null,
+      message: `${created.name} さん（${created.code}）を登録しました。`,
+    };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : '登録に失敗しました。', message: null };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 拠点・部署マスタ
+// ---------------------------------------------------------------------------
+
+const orgCreateSchema = z.object({
+  kind: z.enum(['office', 'department']),
+  name: z.string().trim().min(1, '名前を入力してください。').max(50, '名前が長すぎます。'),
+  sortOrder: z.coerce.number().int().min(0).max(9999),
+});
+
+export async function createOrganizationAction(
+  _prev: ActionState,
+  formData: FormData
+): Promise<ActionState> {
+  const actor = await requireAdminActor();
+  if (!actor.ok) return actor.state;
+
+  const parsed = orgCreateSchema.safeParse({
+    kind: formData.get('kind'),
+    name: formData.get('name'),
+    sortOrder: formData.get('sortOrder') || 0,
+  });
+  if (!parsed.success) {
+    return { error: parsed.error.issues[0]?.message ?? '入力を確認してください。', message: null };
+  }
+
+  const label = parsed.data.kind === 'office' ? '拠点' : '部署';
+
+  try {
+    const created =
+      parsed.data.kind === 'office'
+        ? await createOffice({ name: parsed.data.name, sortOrder: parsed.data.sortOrder })
+        : await createDepartment({ name: parsed.data.name, sortOrder: parsed.data.sortOrder });
+
+    await auditRecord({
+      actorEmployeeId: actor.id,
+      action: 'organization.create',
+      targetType: parsed.data.kind === 'office' ? 'Office' : 'Department',
+      targetId: created.id,
+      payload: { name: created.name },
+    });
+
+    revalidatePath('/admin/organizations');
+    return { error: null, message: `${label}「${created.name}」を追加しました。` };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : '追加に失敗しました。', message: null };
+  }
+}
+
+const orgUpdateSchema = z.object({
+  kind: z.enum(['office', 'department']),
+  id: z.string().min(1),
+  name: z.string().trim().min(1, '名前を入力してください。').max(50, '名前が長すぎます。'),
+  sortOrder: z.coerce.number().int().min(0).max(9999),
+  isActive: z.boolean(),
+});
+
+export async function updateOrganizationAction(
+  _prev: ActionState,
+  formData: FormData
+): Promise<ActionState> {
+  const actor = await requireAdminActor();
+  if (!actor.ok) return actor.state;
+
+  const parsed = orgUpdateSchema.safeParse({
+    kind: formData.get('kind'),
+    id: formData.get('id'),
+    name: formData.get('name'),
+    sortOrder: formData.get('sortOrder') || 0,
+    isActive: formData.get('isActive') === 'on',
+  });
+  if (!parsed.success) {
+    return { error: parsed.error.issues[0]?.message ?? '入力を確認してください。', message: null };
+  }
+
+  const label = parsed.data.kind === 'office' ? '拠点' : '部署';
+
+  try {
+    const updated =
+      parsed.data.kind === 'office'
+        ? await updateOffice(parsed.data)
+        : await updateDepartment(parsed.data);
+
+    await auditRecord({
+      actorEmployeeId: actor.id,
+      action: 'organization.update',
+      targetType: parsed.data.kind === 'office' ? 'Office' : 'Department',
+      targetId: updated.id,
+      payload: { name: updated.name, isActive: updated.isActive },
+    });
+
+    revalidatePath('/admin/organizations');
+    return { error: null, message: `${label}「${updated.name}」を更新しました。` };
   } catch (e) {
     return { error: e instanceof Error ? e.message : '更新に失敗しました。', message: null };
   }

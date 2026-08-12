@@ -18,7 +18,11 @@ export type AuditAction =
   | 'approval.self_confirm'
   | 'approval.self_revoke'
   | 'approval.approve'
-  | 'approval.revoke';
+  | 'approval.revoke'
+  | 'employee.create'
+  | 'employee.update'
+  | 'organization.create'
+  | 'organization.update';
 
 export async function record(params: {
   actorEmployeeId: string | null;

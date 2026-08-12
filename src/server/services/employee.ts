@@ -66,19 +66,7 @@ export async function listSubordinates(
   });
 }
 
-export async function listOffices() {
-  return prisma.office.findMany({
-    where: { isActive: true },
-    orderBy: { sortOrder: 'asc' },
-  });
-}
-
-export async function listDepartments() {
-  return prisma.department.findMany({
-    where: { isActive: true },
-    orderBy: { sortOrder: 'asc' },
-  });
-}
+// 拠点・部署の取得と更新は services/organization.ts に置いてある
 
 /** 承認印に使う表示名。未設定なら氏名を使う（旧版の社員マスタI列と同じ扱い） */
 export function stampLabel(employee: Pick<Employee, 'name' | 'stampName'>): string {
@@ -114,4 +102,54 @@ export async function updateEmployee(params: {
     },
     include: orgInclude,
   });
+}
+
+export class EmployeeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EmployeeError';
+  }
+}
+
+/**
+ * 社員の新規登録（管理者向け）。
+ *
+ * 社員コードはログインIDを兼ねるため一意でなければならない。
+ * 旧版はスプレッドシートに手で追記していたので重複が起きえたが、
+ * ここは DB の一意制約で担保し、重複時は分かる文言に置き換える。
+ */
+export async function createEmployee(params: {
+  code: string;
+  name: string;
+  email?: string | null;
+  stampName?: string | null;
+  officeId?: string | null;
+  departmentId?: string | null;
+  approverId?: string | null;
+  isAdmin?: boolean;
+}): Promise<EmployeeWithOrg> {
+  try {
+    return await prisma.employee.create({
+      data: {
+        code: params.code,
+        name: params.name,
+        email: params.email ?? null,
+        stampName: params.stampName ?? null,
+        officeId: params.officeId ?? null,
+        departmentId: params.departmentId ?? null,
+        approverId: params.approverId ?? null,
+        isAdmin: params.isAdmin ?? false,
+      },
+      include: orgInclude,
+    });
+  } catch (e) {
+    if (typeof e === 'object' && e !== null && (e as { code?: string }).code === 'P2002') {
+      const target = (e as { meta?: { target?: string[] } }).meta?.target ?? [];
+      if (target.includes('email')) {
+        throw new EmployeeError('このメールアドレスは既に登録されています。');
+      }
+      throw new EmployeeError(`社員コード ${params.code} は既に使われています。`);
+    }
+    throw e;
+  }
 }

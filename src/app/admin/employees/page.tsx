@@ -1,12 +1,10 @@
 import Link from 'next/link';
 import { requireAdmin } from '@/server/auth/session';
-import {
-  listDepartments,
-  listEmployees,
-  listOffices,
-} from '@/server/services/employee';
+import { listEmployees } from '@/server/services/employee';
+import { listDepartments, listOffices } from '@/server/services/organization';
 import { AppHeader } from '@/components/AppHeader';
 import { EmployeeRow } from './EmployeeRow';
+import { NewEmployeeForm } from './NewEmployeeForm';
 
 export default async function AdminEmployeesPage() {
   const viewer = await requireAdmin('/admin/employees');
@@ -39,6 +37,12 @@ export default async function AdminEmployeesPage() {
             在籍 {employees.filter((e) => e.isActive).length} 名 / 全 {employees.length} 名
           </p>
         </div>
+
+        <NewEmployeeForm
+          offices={offices.map((o) => ({ id: o.id, name: o.name }))}
+          departments={departments.map((d) => ({ id: d.id, name: d.name }))}
+          approvers={approvers}
+        />
 
         {withoutApprover > 0 ? (
           <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">

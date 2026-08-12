@@ -9,6 +9,11 @@ const MENU = [
     description: '氏名・所属・承認者・管理者権限・在籍状態を変更します。',
   },
   {
+    href: '/admin/organizations',
+    title: '拠点・部署マスタ',
+    description: '組織変更にあわせて拠点・部署を追加・改名します。',
+  },
+  {
     href: '/admin/holidays',
     title: '休日設定',
     description: '法定休日・所定休日・祝日を登録します。未登録の日は土日が休日になります。',
