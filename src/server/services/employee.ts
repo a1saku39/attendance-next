@@ -84,3 +84,34 @@ export async function listDepartments() {
 export function stampLabel(employee: Pick<Employee, 'name' | 'stampName'>): string {
   return employee.stampName?.trim() || employee.name;
 }
+
+/** 社員マスタの更新（管理者向け）。旧「社員マスタ」シートの手編集に相当する */
+export async function updateEmployee(params: {
+  id: string;
+  name?: string;
+  stampName?: string | null;
+  officeId?: string | null;
+  departmentId?: string | null;
+  approverId?: string | null;
+  isAdmin?: boolean;
+  isActive?: boolean;
+}): Promise<EmployeeWithOrg> {
+  // 自分自身を承認者にすると承認が永久に回らなくなる
+  if (params.approverId && params.approverId === params.id) {
+    throw new Error('自分自身を承認者に設定することはできません。');
+  }
+
+  return prisma.employee.update({
+    where: { id: params.id },
+    data: {
+      ...(params.name !== undefined ? { name: params.name } : {}),
+      ...(params.stampName !== undefined ? { stampName: params.stampName } : {}),
+      ...(params.officeId !== undefined ? { officeId: params.officeId } : {}),
+      ...(params.departmentId !== undefined ? { departmentId: params.departmentId } : {}),
+      ...(params.approverId !== undefined ? { approverId: params.approverId } : {}),
+      ...(params.isAdmin !== undefined ? { isAdmin: params.isAdmin } : {}),
+      ...(params.isActive !== undefined ? { isActive: params.isActive } : {}),
+    },
+    include: orgInclude,
+  });
+}
